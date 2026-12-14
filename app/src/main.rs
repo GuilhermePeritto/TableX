@@ -11,6 +11,7 @@ mod permissions;
 mod remote;
 mod settings;
 mod ui;
+mod update;
 
 fn main() -> anyhow::Result<()> {
     // GUI subsystem on Windows (no console window); when started from a

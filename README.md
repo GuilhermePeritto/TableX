@@ -25,17 +25,34 @@ input, em LAN cabeada.
 Cada crate de plataforma tem um trait comum em `lib.rs` e uma implementação em
 `macos.rs` / `win.rs`.
 
-## Gerar o app do Mac
+## Gerar os instaladores
 
 ```sh
-cargo app                      # gera dist/TableX.app e dist/TableX-<versão>.dmg (no Windows: dist/TableX.exe)
-open dist/TableX.app
+cargo app      # Mac: dist/TableX.app, dist/TableX-<versão>.dmg e o -mac.zip do atualizador
+               # Windows: dist/TableX.exe e dist/TableX-Setup-<versão>.exe
 ```
 
-Copie `dist/TableX.app` para `/Applications` se quiser. Sem certificado o app é
-assinado ad hoc e o macOS pede as permissões (Gravação de Tela, Acessibilidade)
-de novo a cada build; com um certificado Apple Development elas ficam:
+No Windows o instalador precisa do Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
+Ele instala por usuário em `%LOCALAPPDATA%\Programs\TableX`, sem pedir administrador.
+No Mac o app é assinado ad hoc e identificado por `app.tablex.TableX`, então as
+permissões continuam valendo entre versões. Com certificado:
 `TABLEX_SIGN_IDENTITY="Apple Development: …" cargo app`.
+
+## Publicar uma versão (atualização automática)
+
+```sh
+cargo release 0.2.0
+```
+
+O comando troca a versão no `Cargo.toml`, faz o commit, cria a tag `v0.2.0` e envia
+para o GitHub. O workflow `release.yml` gera o DMG/zip do Mac (Apple Silicon e Intel)
+e o instalador do Windows, e publica a release com o `SHA256SUMS`. Os apps instalados
+procuram versões novas ao abrir e a cada 6 horas, em Configurações › Sobre. Eles
+baixam e conferem o hash, e no reinício trocam o app (Mac) ou rodam o instalador em
+modo silencioso (Windows).
+
+Logs: `~/Library/Application Support/TableX/tablex.log` (Mac) e
+`%APPDATA%\TableX\tablex.log` (Windows).
 
 ## Rodar
 

@@ -203,6 +203,50 @@ struct TapState {
     mouse_captured: bool,
 }
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+pub fn secure_input() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> *mut AnyObject;
+}
+
+/// Name of the app holding Secure Keyboard Entry, if known.
+pub fn secure_input_app() -> Option<String> {
+    use objc2_foundation::NSString;
+    unsafe {
+        let dict = CGSessionCopyCurrentDictionary();
+        if dict.is_null() {
+            return None;
+        }
+        let key = NSString::from_str("kCGSSessionSecureInputPID");
+        let pid: *mut AnyObject = msg_send![dict, objectForKey: &*key];
+        let name = if pid.is_null() {
+            None
+        } else {
+            let pid: i32 = msg_send![pid, intValue];
+            let app: *mut AnyObject = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid
+            ];
+            if app.is_null() {
+                None
+            } else {
+                let n: *mut NSString = msg_send![app, localizedName];
+                n.as_ref().map(|n| n.to_string())
+            }
+        };
+        let _: () = msg_send![dict, release];
+        name
+    }
+}
+
 /// Moves the cursor (global points, top-left origin, like CGEvent locations).
 pub fn warp(x: f32, y: f32) {
     unsafe {
@@ -268,6 +312,7 @@ extern "C" fn tap_callback(
     }
     let key = |hid: Option<Hid>, down: bool, st: &mut TapState| -> CGEventRef {
         let Some(hid) = hid else {
+            stats::bump(&stats::KEYS_UNMAPPED);
             return if grabbing { ptr::null_mut() } else { event };
         };
         if st.hotkey.feed(hid, down) {
@@ -275,9 +320,11 @@ extern "C" fn tap_callback(
             return ptr::null_mut();
         }
         if grabbing {
+            stats::bump(&stats::KEYS_GRABBED);
             (st.sink)(LocalInput::Key { hid, down });
             ptr::null_mut() // swallowed: the local machine never sees it
         } else {
+            stats::bump(&stats::KEYS_PASSED);
             event
         }
     };
@@ -560,6 +607,7 @@ impl CgEventInjector {
             Some(MacKey::Key(code)) => unsafe {
                 let ev = CGEventCreateKeyboardEvent(self.src(), code, down);
                 if ev.is_null() {
+                    stats::bump(&stats::INJECT_FAILED);
                     return;
                 }
                 if let Some(m) = MODIFIERS.iter().find(|m| m.0 == code) {
@@ -579,7 +627,7 @@ impl CgEventInjector {
                 self.post(ev);
             },
             Some(MacKey::Media(nx)) => self.media(nx, down),
-            None => {}
+            None => stats::bump(&stats::INJECT_FAILED),
         }
     }
 

@@ -88,6 +88,8 @@ pub struct Settings {
     pub extend_screens: bool,
     /// Side of the Mac's screen where the extra screens sit.
     pub extend_side: tablex_proto::Side,
+    /// Look for new versions automatically (GitHub releases).
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -110,6 +112,7 @@ impl Default for Settings {
             toolbar_x: 0.5,
             extend_screens: false,
             extend_side: tablex_proto::Side::Left,
+            check_updates: true,
         }
     }
 }

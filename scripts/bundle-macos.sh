@@ -1,8 +1,10 @@
 #!/bin/sh
 # Builds dist/TableX.app (release, this Mac's architecture), signs it and
-# packs it into dist/TableX-<version>.dmg (drag to Applications).
+# packs it into dist/TableX-<version>.dmg (drag to Applications) and
+# dist/TableX-<version>-mac.zip (what the in-app updater downloads).
 #
 #   scripts/bundle-macos.sh
+#   TABLEX_UNIVERSAL=1 scripts/bundle-macos.sh     # Apple Silicon + Intel (releases)
 #   TABLEX_SIGN_IDENTITY="Apple Development: ..." scripts/bundle-macos.sh
 #
 # Without an identity the app is signed ad hoc, identified by its bundle id
@@ -18,11 +20,18 @@ CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP=dist/TableX.app
 
-"$CARGO" build --release -p tablex
-
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/tablex "$APP/Contents/MacOS/TableX"
+if [ "${TABLEX_UNIVERSAL:-0}" = "1" ]; then
+    for t in aarch64-apple-darwin x86_64-apple-darwin; do
+        "$CARGO" build --release -p tablex --target "$t"
+    done
+    lipo -create -output "$APP/Contents/MacOS/TableX" \
+        target/aarch64-apple-darwin/release/tablex target/x86_64-apple-darwin/release/tablex
+else
+    "$CARGO" build --release -p tablex
+    cp target/release/tablex "$APP/Contents/MacOS/TableX"
+fi
 cp app/assets/icon/TableX.icns "$APP/Contents/Resources/TableX.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -74,6 +83,11 @@ hdiutil create -quiet -volname "TableX" -srcfolder "$STAGE" -fs HFS+ -format UDZ
 if [ "$IDENTITY" != "-" ]; then
     codesign --force --sign "$IDENTITY" "$DMG"
 fi
+
+# Zip for the updater (keeps the signature and the bundle as one folder).
+ZIP="dist/TableX-$VERSION-mac.zip"
+rm -f "$ZIP"
+ditto -c -k --keepParent "$APP" "$ZIP"
 
 echo
 echo "Pronto: $APP"

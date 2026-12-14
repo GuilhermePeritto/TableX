@@ -5,6 +5,7 @@
 //! encoded with postcard; hot-path data (video, audio, input) uses the compact
 //! fixed headers in [`video`] and the [`InputEvent`] datagrams.
 
+pub mod audio;
 pub mod clock;
 pub mod video;
 
@@ -191,6 +192,11 @@ pub enum Control {
     /// permission missing). The controller shows why its input does nothing.
     InputUnavailable {
         reason: String,
+    },
+    /// Informational message for the person on the other side (e.g. "keys
+    /// are blocked by Secure Keyboard Entry on the Mac").
+    Notice {
+        text: String,
     },
 }
 

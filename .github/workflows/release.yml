@@ -1,0 +1,74 @@
+# Release: `cargo release <versão>` cria a tag v<versão>; aqui saem o DMG/zip do Mac e o instalador do
+# Windows. A release só é criada quando os dois terminam, com o SHA256SUMS que o atualizador do app confere:
+# antes disso nenhum TableX instalado enxerga a versão.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Versão do Cargo.toml = tag
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: cargo test --all
+      - name: App, DMG e zip (Apple Silicon + Intel)
+        run: TABLEX_UNIVERSAL=1 CARGO=cargo sh scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            dist/*.dmg
+            dist/*-mac.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Versão do Cargo.toml = tag
+        shell: bash
+        run: test "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$GITHUB_REF_NAME"
+      - run: cargo test --all
+      - name: Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Instalador
+        run: cargo app
+      - shell: bash
+        run: test -f "dist/TableX-Setup-${GITHUB_REF_NAME#v}.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/TableX-Setup-*.exe
+
+  publicar:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: out
+        run: sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Cria a release
+        run: >
+          gh release create "$GITHUB_REF_NAME" out/*
+          --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME#v}" --generate-notes --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

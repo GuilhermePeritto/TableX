@@ -39,6 +39,11 @@ pub enum Command {
     SetQuality(Quality),
     /// Sync the clipboard with the other machine during sessions.
     SetClipboardSync(bool),
+    /// Send this machine's sound when shared / play the remote's sound.
+    SetAudio {
+        share: bool,
+        play: bool,
+    },
     /// The app is quitting: end the sessions, tell the other side, then
     /// signal `done`.
     Shutdown(mpsc::Sender<()>),
@@ -350,8 +355,12 @@ struct State {
     /// The last `Sharing` being torn down: a new capture of the same screen
     /// must wait for it (Windows allows one duplication per output).
     sharing_teardown: Option<tokio::task::JoinHandle<()>>,
+    audio_share: Arc<std::sync::atomic::AtomicBool>,
+    audio_play: Arc<std::sync::atomic::AtomicBool>,
     /// Injects the remote's input while it controls this machine.
     injection: Option<Injection>,
+    /// Last Secure Keyboard Entry warning (rate limit).
+    secure_warned: Option<std::time::Instant>,
     clipboard: Option<ClipboardSync>,
     sync_clipboard: bool,
     /// What our control requests ask for (extra screens or not).
@@ -479,7 +488,10 @@ async fn run(
         our_code: peer.fingerprint().short(),
         dialed: None,
         sharing_teardown: None,
+        audio_share: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        audio_play: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         injection: None,
+        secure_warned: None,
         clipboard: None,
         sync_clipboard: true,
         extend: None,
@@ -770,6 +782,14 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
             st.sync_clipboard = on;
             vec![]
         }
+        Command::SetAudio { share, play } => {
+            // Read live by the running capture / player.
+            st.audio_share
+                .store(share, std::sync::atomic::Ordering::Relaxed);
+            st.audio_play
+                .store(play, std::sync::atomic::Ordering::Relaxed);
+            vec![]
+        }
         Command::Shutdown(done) => {
             let mut actions = st.session.stop_controlling();
             actions.extend(st.session.stop_sharing());
@@ -806,6 +826,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                             let _ = commands.send(Command::MediaError { viewing: true, msg });
                         })
                     },
+                    st.audio_play.clone(),
                 ) {
                     Ok(v) => st.viewing = Some(v),
                     Err(e) => ctx.notify.send(Event::Error(format!("Visualizador: {e}"))),
@@ -858,8 +879,32 @@ async fn handle_message(msg: Control, st: &mut State, ctx: &Ctx) {
         Control::Input(ev) => {
             // Only exists while this machine is shared with control allowed.
             if let Some(inj) = &st.injection {
+                if matches!(ev, tablex_proto::InputEvent::Key { .. })
+                    && st
+                        .secure_warned
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(20))
+                    && tablex_input::secure_input_enabled()
+                {
+                    // macOS drops synthetic keys while another app holds
+                    // Secure Keyboard Entry: say so on both sides.
+                    st.secure_warned = Some(std::time::Instant::now());
+                    let who = tablex_input::secure_input_app()
+                        .map_or("Outro app".to_string(), |n| format!("O app “{n}”"));
+                    let text = format!(
+                        "{who} ativou a Entrada Segura de Teclado no Mac: o teclado remoto fica bloqueado até ela ser desligada (ex.: feche o campo de senha ou desative em Terminal › Entrada Segura de Teclado)."
+                    );
+                    tracing::warn!("secure keyboard entry on: {text}");
+                    ctx.notify.send(Event::Notice(text.clone()));
+                    inj.send(ev);
+                    send(st, ctx, Control::Notice { text }).await;
+                    return;
+                }
                 inj.send(ev);
             }
+            return;
+        }
+        Control::Notice { text } => {
+            ctx.notify.send(Event::Notice(text));
             return;
         }
         Control::InputUnavailable { reason } => {
@@ -956,8 +1001,9 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                 let control: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(move |msg| {
                     let _ = commands.send(Command::SendControl(msg));
                 });
+                let share_audio = st.audio_share.clone();
                 match tokio::task::spawn_blocking(move || {
-                    Sharing::start(&s2, out, on_error, control)
+                    Sharing::start(&s2, out, on_error, control, share_audio)
                 })
                 .await
                 {

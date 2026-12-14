@@ -97,10 +97,11 @@ pub struct ToolbarState {
     pub since: Instant,
     pub stats: Snapshot,
     pub remote_name: String,
-    pub displays: usize,
     pub rtt: String,
     pub fullscreen: bool,
     pub pinned: bool,
+    /// Keys typed now go to the remote.
+    pub keyboard: bool,
 }
 
 #[derive(Default)]
@@ -172,10 +173,11 @@ pub fn toolbar_ui(
         "Latência da imagem: p50 {:.1} ms · p95 {:.1} ms",
         s.stats.p50_ms, s.stats.p95_ms
     ));
-    widgets::icon_button(ui, ph::MONITOR_PLAY, 34.0, false).on_hover_text(format!(
-        "Monitores remotos: {} (seleção em breve)",
-        s.displays
-    ));
+    widgets::icon_button(ui, ph::KEYBOARD, 34.0, s.keyboard).on_hover_text(if s.keyboard {
+        format!("Teclado enviado para {}", s.remote_name)
+    } else {
+        "Teclado neste computador (clique na tela remota para digitar nela)".to_string()
+    });
     separator(ui);
     let full_icon = if s.fullscreen {
         ph::CORNERS_IN
@@ -415,7 +417,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .remote
             .as_ref()
             .map_or("remoto".to_string(), |r| r.0.name.clone()),
-        displays: app.viewers.len(),
         rtt: app
             .peer
             .rtt_us
@@ -424,6 +425,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .map_or("?".to_string(), |r| format!("{:.2} ms", r as f32 / 1000.0)),
         fullscreen,
         pinned: app.settings.toolbar_pinned,
+        keyboard: app
+            .remote_control
+            .as_ref()
+            .is_some_and(|rc| rc.keys_remote()),
     };
 
     let mut actions = ToolbarActions::default();
@@ -457,6 +462,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
         if audio_changed {
             app.settings.save();
+            app.send_audio();
         }
         let (id, builder) = floating("tablex-zoom", zoom, ZOOM);
         ctx.show_viewport_immediate(id, builder, |ui, _| {

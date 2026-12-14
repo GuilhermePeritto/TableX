@@ -428,6 +428,77 @@ struct Win32Viewer {
     shared: Arc<Shared>,
 }
 
+pub fn raise_window(title: &str, activate: bool) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_MENU,
+    };
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, &HSTRING::from(title)) else {
+            return false;
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != GetCurrentProcessId() {
+            return false;
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        if activate && GetForegroundWindow() != hwnd {
+            if !SetForegroundWindow(hwnd).as_bool() {
+                // A background app may not take the foreground; a key event
+                // from this process lifts that restriction (what winit does).
+                let alt = |flags| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                };
+                SendInput(
+                    &[alt(Default::default()), alt(KEYEVENTF_KEYUP)],
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = SetFocus(Some(hwnd));
+        }
+        true
+    }
+}
+
+pub fn foreground_id() -> u64 {
+    unsafe { GetForegroundWindow() }.0 as u64
+}
+
+pub fn foreground_title() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let ours = pid == GetCurrentProcessId();
+        Some(format!(
+            "{}{}",
+            String::from_utf16_lossy(&buf[..n.max(0) as usize]),
+            if ours { " (TableX)" } else { "" }
+        ))
+    }
+}
+
 pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
@@ -659,6 +730,14 @@ impl ViewerWindow for Win32Viewer {
 
     fn has_focus(&self) -> bool {
         self.is_open() && unsafe { GetForegroundWindow() } == self.hwnd()
+    }
+
+    fn native_id(&self) -> u64 {
+        if self.is_open() {
+            self.hwnd().0 as u64
+        } else {
+            0
+        }
     }
 
     fn focus(&self) {

@@ -89,6 +89,41 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
+/// Puts this app's window titled `title` above every other window, on every
+/// Space / desktop (also over full-screen apps). With `activate`, also
+/// brings TableX to the front and gives that window the keyboard focus
+/// (access requests). Returns false if no such window exists yet.
+pub fn raise_window(title: &str, activate: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::raise_window(title, activate);
+    #[cfg(target_os = "windows")]
+    return win::raise_window(title, activate);
+    #[allow(unreachable_code)]
+    {
+        let _ = (title, activate);
+        false
+    }
+}
+
+/// Native id of the window in front (Windows HWND; 0 elsewhere).
+pub fn foreground_id() -> u64 {
+    #[cfg(target_os = "windows")]
+    return win::foreground_id();
+    #[allow(unreachable_code)]
+    0
+}
+
+/// Title of the window in front (Windows) / name of the app in front
+/// (macOS), for diagnostics.
+pub fn foreground_window_title() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos::frontmost_app();
+    #[cfg(target_os = "windows")]
+    return win::foreground_title();
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Main-thread handle of a viewer window.
 pub trait ViewerWindow {
     /// False once the user closed the window.
@@ -116,6 +151,10 @@ pub trait ViewerWindow {
     fn place_on(&self, monitor: &Monitor);
     fn focus(&self);
     fn close(&self);
+    /// Native window id (HWND on Windows; 0 where unused).
+    fn native_id(&self) -> u64 {
+        0
+    }
 }
 
 /// Settings shared by the UI and the presenter.

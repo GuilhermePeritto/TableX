@@ -32,15 +32,30 @@ impl Injection {
             tablex_capture::display_rect(id).map(|[x, y, w, h]| DisplayRect { x, y, w, h })
         });
         let mut injector = tablex_input::injector(resolver).map_err(|e| e.to_string())?;
+        tracing::info!(
+            "input injection started (permission ok, secure input {})",
+            tablex_input::secure_input_enabled()
+        );
         let (tx, rx) = mpsc::channel::<InputEvent>();
         let thread = std::thread::Builder::new()
             .name("tablex-inject".into())
             .spawn(move || {
-                while let Ok(ev) = rx.recv() {
-                    if let Err(e) = injector.inject(ev) {
-                        tracing::warn!("inject: {e}");
+                let mut log = InjectLog::default();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(ev) => {
+                            log.count(&ev);
+                            if let Err(e) = injector.inject(ev) {
+                                tracing::warn!("inject: {e}");
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
+                    log.maybe_flush();
                 }
+                log.flush();
+                tracing::info!("input injection stopped");
                 // Dropping the injector releases every held key and button.
             })
             .map_err(|e| e.to_string())?;
@@ -63,6 +78,67 @@ impl Drop for Injection {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Every 2 s with activity: how much input arrived and was injected (which
+/// keys is never logged).
+struct InjectLog {
+    keys: u64,
+    mouse: u64,
+    buttons: u64,
+    scroll: u64,
+    since: std::time::Instant,
+    failed_before: u64,
+}
+
+impl Default for InjectLog {
+    fn default() -> Self {
+        Self {
+            keys: 0,
+            mouse: 0,
+            buttons: 0,
+            scroll: 0,
+            since: std::time::Instant::now(),
+            failed_before: tablex_input::stats::snapshot().3,
+        }
+    }
+}
+
+impl InjectLog {
+    fn count(&mut self, ev: &InputEvent) {
+        match ev {
+            InputEvent::Key { .. } => self.keys += 1,
+            InputEvent::MouseAbs { .. } | InputEvent::MouseRel { .. } => self.mouse += 1,
+            InputEvent::Button { .. } => self.buttons += 1,
+            InputEvent::Scroll { .. } => self.scroll += 1,
+            InputEvent::ReleaseAll => {}
+        }
+    }
+
+    fn maybe_flush(&mut self) {
+        if self.since.elapsed() >= Duration::from_secs(2) {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let failed = tablex_input::stats::snapshot().3;
+        if self.keys + self.mouse + self.buttons + self.scroll > 0 {
+            tracing::info!(
+                "injected: {} keys ({} failed), {} mouse moves, {} buttons, {} scrolls; secure input {}",
+                self.keys,
+                failed - self.failed_before,
+                self.mouse,
+                self.buttons,
+                self.scroll,
+                tablex_input::secure_input_enabled()
+            );
+        }
+        *self = Self {
+            failed_before: failed,
+            ..Self::default()
+        };
     }
 }
 

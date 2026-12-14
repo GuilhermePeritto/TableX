@@ -77,6 +77,11 @@ pub enum LocalInput {
 pub struct GrabSwitch {
     keys: Arc<AtomicBool>,
     mouse: Arc<AtomicBool>,
+    /// Input forwarding on, and the native ids of the windows that show the
+    /// remote screen: while one of them is in front, keys go remote even
+    /// if the UI has not caught up yet (checked at each key).
+    enabled: Arc<AtomicBool>,
+    targets: Arc<std::sync::RwLock<Vec<u64>>>,
 }
 
 impl GrabSwitch {
@@ -85,6 +90,22 @@ impl GrabSwitch {
     }
     pub fn get(&self) -> bool {
         self.keys.load(Ordering::Relaxed)
+    }
+    pub fn set_targets(&self, enabled: bool, targets: Vec<u64>) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if let Ok(mut t) = self.targets.write() {
+            if *t != targets {
+                *t = targets;
+            }
+        }
+    }
+    /// Keys go remote: the UI says so, or the window in front (`foreground`,
+    /// native id) shows the remote screen.
+    pub fn wants_keys(&self, foreground: u64) -> bool {
+        self.get()
+            || (foreground != 0
+                && self.enabled.load(Ordering::Relaxed)
+                && self.targets.read().is_ok_and(|t| t.contains(&foreground)))
     }
     pub fn set_mouse(&self, captured: bool) {
         self.mouse.store(captured, Ordering::Relaxed);
@@ -104,6 +125,53 @@ pub fn warp_cursor(x: f32, y: f32) {
 }
 
 pub type Sink = Box<dyn FnMut(LocalInput) + Send>;
+
+/// Counters for diagnostics (logged by the app; never which keys).
+pub mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Keys the hook swallowed and handed to the sink (sent to the remote).
+    pub static KEYS_GRABBED: AtomicU64 = AtomicU64::new(0);
+    /// Keys the hook let through to this machine (not grabbing).
+    pub static KEYS_PASSED: AtomicU64 = AtomicU64::new(0);
+    /// Keys with no HID mapping.
+    pub static KEYS_UNMAPPED: AtomicU64 = AtomicU64::new(0);
+    /// Injected keys whose OS event could not be created/mapped.
+    pub static INJECT_FAILED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn bump(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// (grabbed, passed, unmapped, inject_failed)
+    pub fn snapshot() -> (u64, u64, u64, u64) {
+        (
+            KEYS_GRABBED.load(Ordering::Relaxed),
+            KEYS_PASSED.load(Ordering::Relaxed),
+            KEYS_UNMAPPED.load(Ordering::Relaxed),
+            INJECT_FAILED.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// macOS: the app holding Secure Keyboard Entry (see
+/// [`secure_input_enabled`]), if it can be found.
+pub fn secure_input_app() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos::secure_input_app();
+    #[allow(unreachable_code)]
+    None
+}
+
+/// macOS: another app turned on Secure Keyboard Entry (password fields,
+/// Terminal option…), which can block synthetic key events. Always false
+/// elsewhere.
+pub fn secure_input_enabled() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::secure_input();
+    #[allow(unreachable_code)]
+    false
+}
 
 /// Global hook on the controlling machine. Keyboard events are swallowed
 /// only while the [`GrabSwitch`] is on; mouse events are observed, never
@@ -232,6 +300,20 @@ impl HotkeyDetector {
 mod tests {
     use super::*;
     use keymap::usage::*;
+
+    #[test]
+    fn keys_follow_the_window_in_front() {
+        let g = GrabSwitch::default();
+        assert!(!g.wants_keys(42));
+        g.set_targets(true, vec![42, 7]);
+        assert!(g.wants_keys(42));
+        assert!(!g.wants_keys(9));
+        assert!(!g.wants_keys(0));
+        g.set_targets(false, vec![42]);
+        assert!(!g.wants_keys(42));
+        g.set(true);
+        assert!(g.wants_keys(9));
+    }
 
     #[test]
     fn hotkey() {

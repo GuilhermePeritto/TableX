@@ -14,7 +14,10 @@ use super::theme::{self, Gfx};
 use super::{format_duration, widgets};
 
 const REQUEST: egui::Vec2 = egui::Vec2::new(460.0, 360.0);
-const BADGE: egui::Vec2 = egui::Vec2::new(430.0, 52.0);
+const REQUEST_TITLE: &str = "TableX — Pedido de acesso";
+const BADGE_TITLE: &str = "TableX — Sessão ativa";
+const TOAST_TITLE: &str = "TableX — Aviso";
+pub const BADGE: egui::Vec2 = egui::Vec2::new(440.0, 52.0);
 
 fn builder(title: &str, pos: egui::Pos2, size: egui::Vec2) -> ViewportBuilder {
     ViewportBuilder::default()
@@ -60,18 +63,24 @@ pub fn request_window(
     let pos = ((screen(ctx) - REQUEST) / 2.0).to_pos2();
     let id = ViewportId::from_hash_of("tablex-request");
     let mut answer = None;
-    if since.elapsed() < std::time::Duration::from_millis(1500) && !ctx.input_for(id, |i| i.focused)
-    {
+    // In front of everything (other apps, full-screen Spaces), focused,
+    // for the first seconds; then it stays on top without stealing focus.
+    let fresh = since.elapsed() < std::time::Duration::from_millis(2500);
+    if fresh && !ctx.input_for(id, |i| i.focused) {
+        tablex_render::raise_window(REQUEST_TITLE, true);
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
         ctx.send_viewport_cmd_to(
             id,
             egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
         );
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    } else {
+        tablex_render::raise_window(REQUEST_TITLE, false);
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
     ctx.show_viewport_immediate(
         id,
-        builder("TableX — Pedido de acesso", pos, REQUEST).with_active(true),
+        builder(REQUEST_TITLE, pos, REQUEST).with_active(true),
         |ui, _| {
             let rect = ui.max_rect();
             card(ui, rect);
@@ -148,41 +157,54 @@ pub fn sharing_badge(ctx: &egui::Context, with: &str, since: Instant) -> bool {
     let mut stop = false;
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of("tablex-badge"),
-        builder("TableX — Sessão ativa", pos, BADGE),
+        builder(BADGE_TITLE, pos, BADGE),
         |ui, _| {
-            let rect = ui.max_rect();
-            let r = CornerRadius::same((rect.height() / 2.0) as u8);
-            ui.painter()
-                .rect_filled(rect, r, Color32::from_rgba_premultiplied(20, 17, 36, 240));
-            ui.painter().rect_stroke(
-                rect,
-                r,
-                Stroke::new(1.0, theme::WINDOW_BORDER),
-                egui::StrokeKind::Inside,
-            );
-            let p = ui.painter();
-            widgets::status_dot(p, pos2(rect.left() + 24.0, rect.center().y), theme::GREEN);
-            p.text(
-                pos2(rect.left() + 40.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                format!(
-                    "{with} está controlando · {}",
-                    format_duration(since.elapsed())
-                ),
-                theme::medium(13.5),
-                theme::TEXT,
-            );
-            let button = Rect::from_min_max(
-                pos2(rect.right() - 108.0, rect.top() + 9.0),
-                pos2(rect.right() - 10.0, rect.bottom() - 9.0),
-            );
-            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(button));
-            if widgets::danger_button(&mut b, ph::X, "Encerrar").clicked() {
+            if badge_ui(ui, with, since) {
                 stop = true;
             }
         },
     );
+    tablex_render::raise_window(BADGE_TITLE, false);
     ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    stop
+}
+
+/// Content of the sharing badge (also used by the UI snapshots).
+pub fn badge_ui(ui: &mut Ui, with: &str, since: Instant) -> bool {
+    let mut stop = false;
+    let rect = ui.max_rect();
+    let r = CornerRadius::same((rect.height() / 2.0) as u8);
+    ui.painter()
+        .rect_filled(rect, r, Color32::from_rgba_premultiplied(20, 17, 36, 240));
+    ui.painter().rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, theme::WINDOW_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    // Button: right-aligned, vertically centered.
+    let size = widgets::danger_size(ui, ph::X, "Encerrar");
+    let button = Rect::from_center_size(pos2(rect.right() - 10.0 - size.x / 2.0, cy), size);
+    if widgets::danger_pill(ui, button, ph::X, "Encerrar").clicked() {
+        stop = true;
+    }
+    let p = ui.painter();
+    widgets::status_dot(p, pos2(rect.left() + 26.0, cy), theme::GREEN);
+    // Text: between the dot and the button, elided if it is too long.
+    let left = rect.left() + 44.0;
+    let max_w = button.left() - 14.0 - left;
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        format!(
+            "{with} está controlando · {}",
+            format_duration(since.elapsed())
+        ),
+        theme::medium(14.0),
+        theme::TEXT,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+    let galley = p.layout_job(job);
+    p.galley(pos2(left, cy - galley.size().y / 2.0), galley, theme::TEXT);
     stop
 }
 
@@ -195,7 +217,7 @@ pub fn toast(ctx: &egui::Context, text: &str) -> bool {
     let mut close = false;
     ctx.show_viewport_immediate(
         ViewportId::from_hash_of("tablex-toast"),
-        builder("TableX", pos, size),
+        builder(TOAST_TITLE, pos, size),
         |ui, _| {
             let rect = ui.max_rect();
             let r = CornerRadius::same((rect.height() / 2.0) as u8);
@@ -232,6 +254,7 @@ pub fn toast(ctx: &egui::Context, text: &str) -> bool {
             }
         },
     );
+    tablex_render::raise_window(TOAST_TITLE, false);
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
     close
 }

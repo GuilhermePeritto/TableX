@@ -88,10 +88,10 @@ fn snapshots() {
             lost: 0,
         },
         remote_name: "MacBook".into(),
-        displays: 1,
         rtt: "0.40 ms".into(),
         fullscreen: false,
         pinned: true,
+        keyboard: true,
     };
     let mut remote_cursor = true;
     let mut audio = true;
@@ -130,5 +130,25 @@ fn snapshots() {
     h.render()
         .unwrap()
         .save(out_dir().join("2-viewer-overlay.png"))
+        .unwrap();
+
+    // Badge shown on the shared machine.
+    let since = Instant::now() - Duration::from_secs(757);
+    let mut ready = false;
+    let mut h = Harness::builder()
+        .with_accessibility_check(false)
+        .with_size(super::floating::BADGE)
+        .with_pixels_per_point(2.0)
+        .build_ui(move |ui| {
+            if !ready {
+                theme::setup(ui.ctx());
+                ready = true;
+            }
+            super::floating::badge_ui(ui, "DESKTOP-ESCRITORIO", since);
+        });
+    h.run_steps(4);
+    h.render()
+        .unwrap()
+        .save(out_dir().join("4-sharing-badge.png"))
         .unwrap();
 }

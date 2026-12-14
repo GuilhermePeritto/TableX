@@ -629,11 +629,97 @@ fn about(app: &mut App, ui: &mut Ui) {
             "Menos de 16 ms entre a captura e a imagem na tela.",
         );
     });
+    section_title(ui, "Atualizações", None);
+    let mut changed = false;
+    card_frame().show(ui, |ui| {
+        update_row(app, ui);
+        option_row(
+            ui,
+            ph::CLOCK,
+            "Procurar automaticamente",
+            "Verifica as releases do GitHub ao abrir e a cada 6 horas.",
+            |ui| {
+                changed |= toggle(ui, &mut app.settings.check_updates).changed();
+            },
+        );
+    });
+    if changed {
+        app.settings.save();
+    }
     section_title(ui, "Licenças", None);
     card_frame().show(ui, |ui| {
         info_row(ui, ph::TEXT_AA, "Inter", "SIL Open Font License 1.1");
         info_row(ui, ph::SHAPES, "Phosphor Icons", "MIT");
     });
+}
+
+fn update_row(app: &mut App, ui: &mut Ui) {
+    use crate::update::State;
+    let state = app.updater.state();
+    let in_session = !matches!(app.mode, Mode::Idle) || app.sharing.is_some();
+    let (title, desc) = match &state {
+        State::Unavailable => (
+            "Atualizações desligadas".to_string(),
+            "Esta é uma build de desenvolvimento.".to_string(),
+        ),
+        State::Idle => ("Versão atual".into(), "Ainda não verificado.".into()),
+        State::Checking => ("Procurando…".into(), "Consultando as releases.".into()),
+        State::UpToDate => (
+            "Você está na versão mais recente".into(),
+            format!("TableX {}", env!("CARGO_PKG_VERSION")),
+        ),
+        State::Available(r) => (
+            format!("TableX {} disponível", r.version),
+            first_line(&r.notes)
+                .unwrap_or("Nova versão publicada.")
+                .to_string(),
+        ),
+        State::Downloading { version, percent } => {
+            (format!("Baixando {version}…"), format!("{percent}%"))
+        }
+        State::Ready(r) => (
+            format!("TableX {} pronto para instalar", r.version),
+            if in_session {
+                "Encerre a sessão atual para instalar.".into()
+            } else {
+                "O TableX fecha e reabre já atualizado.".into()
+            },
+        ),
+        State::Failed(e) => ("Falha na atualização".into(), e.clone()),
+    };
+    let ctx = ui.ctx().clone();
+    option_row(ui, ph::ARROWS_CLOCKWISE, &title, &desc, |ui| match &state {
+        State::Available(_) => {
+            if widgets::secondary_button(ui, "Baixar").clicked() {
+                app.updater.download();
+            }
+        }
+        State::Ready(_) => {
+            if !in_session && widgets::secondary_button(ui, "Reiniciar e atualizar").clicked() {
+                app.install_update(&ctx);
+            }
+        }
+        State::Idle | State::UpToDate | State::Failed(_) => {
+            if widgets::secondary_button(ui, "Procurar").clicked() {
+                app.updater.check();
+            }
+        }
+        State::Unavailable => {
+            if widgets::secondary_button(ui, "Releases").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(crate::update::RELEASES_URL));
+            }
+        }
+        State::Checking | State::Downloading { .. } => {
+            ui.spinner();
+        }
+    });
+}
+
+fn first_line(notes: &str) -> Option<&str> {
+    notes
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '#']).trim())
+        .find(|l| !l.is_empty())
 }
 
 fn connect_panel(app: &mut App, ui: &mut Ui, rect: Rect) {

@@ -150,6 +150,8 @@ pub struct App {
     ending_locally: bool,
     /// Floating message and when it appeared.
     toast: Option<(String, Instant)>,
+    /// Last logged (input enabled, viewer focused, toolbar focused).
+    focus_logged: Option<(bool, bool, bool)>,
     /// When the pending access request arrived.
     request_since: Instant,
     /// Dragging the toolbar: cursor offset from its left edge.
@@ -164,12 +166,49 @@ pub struct App {
     screen_permission_requested: bool,
     applied_size: Option<Vec2>,
     last_log: Instant,
+    pub(crate) updater: crate::update::Updater,
+    started: Instant,
+    /// Version already announced with a toast.
+    update_announced: Option<String>,
 }
 
 impl App {
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        use crate::update::State;
+        self.updater.tick(self.settings.check_updates, self.started);
+        match self.updater.state() {
+            State::Checking | State::Downloading { .. } => {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            State::Available(r) if self.update_announced.as_ref() != Some(&r.version) => {
+                self.update_announced = Some(r.version.clone());
+                self.toast(format!(
+                    "TableX {} disponível. Atualize em Configurações › Sobre.",
+                    r.version
+                ));
+            }
+            _ => {}
+        }
+        if self.started.elapsed() < Duration::from_secs(12) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Runs the downloaded update and quits (it reopens on the new version).
+    pub(crate) fn install_update(&mut self, ctx: &egui::Context) {
+        match self.updater.install() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.status = Some((true, e)),
+        }
+    }
+
     fn new(peer: PeerHandle, settings: Settings, gfx: Gfx) -> Self {
         let target = settings.last_target.clone();
         peer.send(Command::SetClipboardSync(settings.sync_clipboard));
+        peer.send(Command::SetAudio {
+            share: settings.share_audio,
+            play: settings.remote_audio,
+        });
         Self {
             peer,
             gfx,
@@ -196,6 +235,10 @@ impl App {
             toolbar_drag: None,
             request_since: Instant::now(),
             ending_locally: false,
+            updater: crate::update::Updater::new(),
+            started: Instant::now(),
+            update_announced: None,
+            focus_logged: None,
             toast: None,
             kvm_local: false,
             notice: None,
@@ -290,8 +333,28 @@ impl App {
         } else {
             vec![]
         };
-        let focused = self.input_enabled
-            && (self.viewers.iter().any(|v| v.window.has_focus()) || overlay::overlay_focused(ctx));
+        rc.set_key_targets(
+            self.input_enabled,
+            self.viewers
+                .iter()
+                .map(|v| v.window.native_id())
+                .filter(|&id| id != 0)
+                .collect(),
+        );
+        let viewer_focus = self.viewers.iter().any(|v| v.window.has_focus());
+        let overlay_focus = overlay::overlay_focused(ctx);
+        let focused = self.input_enabled && (viewer_focus || overlay_focus);
+        let why = (self.input_enabled, viewer_focus, overlay_focus);
+        if self.focus_logged != Some(why) {
+            self.focus_logged = Some(why);
+            tracing::info!(
+                "focus: input enabled {}, remote screen focused {}, toolbar focused {}, foreground window {:?}",
+                why.0,
+                why.1,
+                why.2,
+                tablex_render::foreground_window_title()
+            );
+        }
         // Remote screens not shown here (the Mac's own screen when this
         // machine's monitors are its extra screens): the mouse crosses there.
         let shown: Vec<u32> = self.viewers.iter().map(|v| v.display_id).collect();
@@ -377,6 +440,14 @@ impl App {
         self.send(Command::SetPolicy(self.settings.policy()));
         self.send(Command::SetQuality(self.settings.quality));
         self.send(Command::SetClipboardSync(self.settings.sync_clipboard));
+        self.send_audio();
+    }
+
+    pub(crate) fn send_audio(&self) {
+        self.send(Command::SetAudio {
+            share: self.settings.share_audio,
+            play: self.settings.remote_audio,
+        });
     }
 
     fn error(&mut self, msg: impl Into<String>) {
@@ -595,6 +666,10 @@ impl App {
                 }
                 Event::Notice(msg) => {
                     self.notice = Some(msg.clone());
+                    if self.controlling() || self.sharing.is_some() {
+                        // The main window is usually behind the session.
+                        self.toast(msg.clone());
+                    }
                     self.status = Some((false, msg));
                 }
             }
@@ -861,10 +936,30 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0] // transparent: the window shape is painted by us
     }
 
+    /// Runs even while the main window is minimized or covered (eframe then
+    /// skips `ui`): session events must still be handled, and the floating
+    /// windows (access request, badge, toolbar) and keyboard forwarding live
+    /// in `ui`, so painting is forced while any of them is needed.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+        self.refresh_permissions();
+        self.poll_updates(ctx);
+        let floating = matches!(self.dialog, Some(Dialog::Incoming { .. }))
+            || self.sharing.is_some()
+            || !self.viewers.is_empty()
+            || self.remote_control.is_some()
+            || self.toast.is_some();
+        if floating {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            if ctx.input(|i| i.viewport().visible() == Some(false)) {
+                // Hidden: eframe paints only on request (throttled to 10 Hz).
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_events(&ctx);
-        self.refresh_permissions();
 
         // Resize the window when switching between the main and compact views.
         let want = self.wanted_size();

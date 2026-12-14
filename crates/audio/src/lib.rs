@@ -1,38 +1,55 @@
-//! Audio: system output of the controlled peer → speakers of the controller,
-//! microphone of the controller → virtual input device of the controlled peer.
-//! Opus 48 kHz, 5–10 ms frames.
+//! Audio: system output of the controlled peer → speakers of the controller.
+//! (The controller's microphone on the remote needs a virtual audio device;
+//! not done yet.)
+//!
+//! Capture: ScreenCaptureKit on macOS (needs only the Screen Recording
+//! permission), WASAPI loopback on Windows (through cpal). Playback: cpal on
+//! both, behind a small jitter buffer. Wire format: [`tablex_proto::audio`].
+
+mod framer;
+mod play;
+mod synthetic;
+
+#[cfg(target_os = "windows")]
+mod loopback;
+#[cfg(target_os = "macos")]
+mod macos;
+
+pub use framer::{Framer, Resampler};
+pub use play::Player;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
-    #[error("not implemented yet on this platform")]
+    #[error("not available on this platform")]
     Unsupported,
-    #[error("virtual microphone device not installed ({0})")]
-    NoVirtualMic(&'static str),
+    #[error("no audio device")]
+    NoDevice,
     #[error("{0}")]
     Os(String),
 }
 
-/// Interleaved f32 PCM at 48 kHz.
+/// Interleaved f32 PCM.
 pub struct PcmChunk {
     pub channels: u16,
+    pub rate: u32,
     pub samples: Vec<f32>,
     pub capture_us: u64,
 }
 
+/// Captures what this machine plays (excluding TableX itself on macOS).
 pub trait SystemAudioCapture: Send {
     fn start(&mut self, on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Result<(), AudioError>;
     fn stop(&mut self);
 }
 
-pub trait AudioSink: Send {
-    fn play(&mut self, chunk: PcmChunk) -> Result<(), AudioError>;
-}
-
-/// Name of the virtual device the remote microphone is written to.
-pub const fn virtual_mic_device() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "BlackHole 2ch"
-    } else {
-        "CABLE Input (VB-Audio Virtual Cable)"
+pub fn system_capture() -> Result<Box<dyn SystemAudioCapture>, AudioError> {
+    if std::env::var_os("TABLEX_SYNTHETIC").is_some() {
+        return Ok(Box::<synthetic::Synthetic>::default());
     }
+    #[cfg(target_os = "macos")]
+    return Ok(Box::new(macos::ScreenAudio::new()));
+    #[cfg(target_os = "windows")]
+    return Ok(Box::new(loopback::Loopback::new()));
+    #[allow(unreachable_code)]
+    Err(AudioError::Unsupported)
 }

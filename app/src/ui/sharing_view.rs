@@ -55,7 +55,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect) {
     toggles.spacing_mut().item_spacing.x = 8.0;
     let mut changed = false;
     changed |= toggle(&mut toggles, &mut app.settings.share_audio)
-        .on_hover_text("Áudio do sistema (em breve)")
+        .on_hover_text("Envia o som deste computador para quem está controlando")
         .changed();
     toggles.label(RichText::new(ph::SPEAKER_HIGH).font(theme::icon(20.0)));
     toggles.label(RichText::new("Compartilhar áudio").font(theme::medium(13.5)));

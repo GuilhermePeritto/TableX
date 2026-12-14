@@ -75,7 +75,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let Some(st) = guard.as_mut() else {
         return next();
     };
-    let grabbing = st.grab.get();
+    let foreground =
+        unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as u64;
+    let grabbing = st.grab.wants_keys(foreground);
     // AltGr sends a fake Left Ctrl (scancode 0x21D) before Right Alt: the
     // remote's own AltGr handling must not see an extra Ctrl.
     if kb.scanCode & 0x200 != 0 {
@@ -84,6 +86,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
     let extended = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
     let Some(hid) = keymap::from_windows(kb.scanCode as u16, extended, kb.vkCode as u16) else {
+        stats::bump(&stats::KEYS_UNMAPPED);
         return if grabbing { LRESULT(1) } else { next() };
     };
     if st.hotkey.feed(hid, down) {
@@ -91,9 +94,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return LRESULT(1);
     }
     if grabbing {
+        stats::bump(&stats::KEYS_GRABBED);
         (st.sink)(LocalInput::Key { hid, down });
         return LRESULT(1); // swallowed: Win key, Alt+Tab, etc. go remote only
     }
+    stats::bump(&stats::KEYS_PASSED);
     drop(guard);
     next()
 }
@@ -352,7 +357,7 @@ impl SendInputInjector {
                 };
                 Self::keyboard(vk, scan, ext | up);
             }
-            None => {}
+            None => stats::bump(&stats::INJECT_FAILED),
         }
     }
 

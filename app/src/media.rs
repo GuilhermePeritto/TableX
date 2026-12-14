@@ -115,6 +115,7 @@ const MAX_SEND_BACKLOG: usize = 128 * 1024;
 
 pub struct Sharing {
     stop: Arc<AtomicBool>,
+    audio: Option<Box<dyn tablex_audio::SystemAudioCapture>>,
     capturers: Vec<Box<dyn ScreenCapturer>>,
     threads: Vec<JoinHandle<()>>,
     keyframe: HashMap<u32, Arc<AtomicBool>>,
@@ -126,9 +127,11 @@ impl Sharing {
         out: DatagramHandle,
         on_error: OnError,
         control: Arc<dyn Fn(Control) + Send + Sync>,
+        share_audio: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut sharing = Sharing {
+            audio: None,
             stop: stop.clone(),
             capturers: vec![],
             threads: vec![],
@@ -171,6 +174,7 @@ impl Sharing {
             sharing.capturers.push(capturer);
             sharing.threads.push(thread);
         }
+        sharing.audio = start_audio(out.clone(), share_audio, &control);
         // Pointer shape for the viewer's local cursor (sent only on change).
         let stop_cursor = stop.clone();
         sharing.threads.push(
@@ -209,6 +213,9 @@ impl Drop for Sharing {
     fn drop(&mut self) {
         // Encode loops poll `stop`, even if a capturer keeps its sender alive.
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut a) = self.audio.take() {
+            a.stop();
+        }
         for c in &mut self.capturers {
             c.stop();
         }
@@ -217,6 +224,102 @@ impl Drop for Sharing {
             let _ = t.join();
         }
     }
+}
+
+/// Sends this machine's sound (while `share` is on) as 5 ms PCM datagrams.
+/// Failure only costs the sound: the controller is told why.
+fn start_audio(
+    out: DatagramHandle,
+    share: Arc<AtomicBool>,
+    control: &Arc<dyn Fn(Control) + Send + Sync>,
+) -> Option<Box<dyn tablex_audio::SystemAudioCapture>> {
+    let started = tablex_audio::system_capture().and_then(|mut cap| {
+        let mut framer = tablex_audio::Framer::new();
+        let (mut sent, mut since) = (0u64, std::time::Instant::now());
+        cap.start(Box::new(move |chunk| {
+            if !share.load(Ordering::Relaxed) {
+                return;
+            }
+            framer.push(
+                chunk.channels,
+                chunk.rate,
+                &chunk.samples,
+                chunk.capture_us,
+                |packet| {
+                    if out.send(bytes::Bytes::from(packet.encode())).is_ok() {
+                        sent += 1;
+                    }
+                },
+            );
+            if since.elapsed() >= std::time::Duration::from_secs(10) {
+                tracing::info!("audio: sent {sent} packets in the last 10 s");
+                (sent, since) = (0, std::time::Instant::now());
+            }
+        }))?;
+        Ok(cap)
+    });
+    match started {
+        Ok(cap) => Some(cap),
+        Err(e) => {
+            tracing::warn!("audio capture unavailable: {e}");
+            control(Control::Notice {
+                text: format!("O som do outro computador não está disponível: {e}"),
+            });
+            None
+        }
+    }
+}
+
+/// Plays the remote's sound on its own thread (opening the device can take
+/// a moment; the receive task must not wait for it).
+fn audio_receiver(play: Arc<AtomicBool>) -> Option<mpsc::Sender<bytes::Bytes>> {
+    let (tx, rx) = mpsc::channel::<bytes::Bytes>();
+    std::thread::Builder::new()
+        .name("tablex-audio-in".into())
+        .spawn(move || {
+            let mut player: Option<tablex_audio::Player> = None;
+            let mut failed = false;
+            let (mut received, mut since) = (0u64, std::time::Instant::now());
+            let mut last_seq: Option<u16> = None;
+            let mut gaps = 0u64;
+            while let Ok(d) = rx.recv() {
+                let Some(packet) = tablex_proto::audio::AudioPacket::decode(&d) else {
+                    continue;
+                };
+                received += 1;
+                if let Some(prev) = last_seq {
+                    gaps += u64::from(packet.seq.wrapping_sub(prev).saturating_sub(1));
+                }
+                last_seq = Some(packet.seq);
+                if !play.load(Ordering::Relaxed) {
+                    if let Some(p) = &player {
+                        p.clear();
+                    }
+                    continue;
+                }
+                if player.is_none() && !failed {
+                    match tablex_audio::Player::start() {
+                        Ok(p) => player = Some(p),
+                        Err(e) => {
+                            tracing::warn!("audio output unavailable: {e}");
+                            failed = true;
+                        }
+                    }
+                }
+                if let Some(p) = &player {
+                    p.push(&packet);
+                }
+                if since.elapsed() >= std::time::Duration::from_secs(10) {
+                    let (level, underruns) = player.as_ref().map_or((0.0, 0), |p| p.level());
+                    tracing::info!(
+                        "audio: received {received} packets ({gaps} lost) in 10 s; buffer {level:.0} ms; underruns {underruns}"
+                    );
+                    (received, gaps, since) = (0, 0, std::time::Instant::now());
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
 }
 
 /// Drops `value` on a blocking thread so joining media threads never stalls
@@ -337,6 +440,7 @@ impl KeyframeRequests {
 
 impl Viewing {
     /// `request_keyframe` sends a control message to the sharer.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         streams: &[StreamParams],
         viewers: Vec<(Box<dyn Presenter>, Arc<ViewControls>)>,
@@ -345,7 +449,9 @@ impl Viewing {
         stats: Arc<Stats>,
         request_keyframe: impl Fn(Control) + Send + Sync + 'static,
         on_error: OnError,
+        play_audio: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
+        let audio = audio_receiver(play_audio);
         stats.reset();
         let stop = Arc::new(AtomicBool::new(false));
         let request_keyframe: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(request_keyframe);
@@ -482,6 +588,12 @@ impl Viewing {
                     Ok(Err(_)) => break, // connection closed
                     Err(_) => continue,  // timeout
                 };
+                if tablex_proto::audio::is_audio(&d) {
+                    if let Some(a) = &audio {
+                        let _ = a.send(d);
+                    }
+                    continue;
+                }
                 let Some(&stream) = d.first() else { continue };
                 let i = stream as usize;
                 if i >= reasm.len() {

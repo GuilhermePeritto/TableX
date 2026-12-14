@@ -121,6 +121,49 @@ fn make_cursor(c: &Cursor) -> Option<Retained<objc2_app_kit::NSCursor>> {
     }
 }
 
+pub fn raise_window(title: &str, activate: bool) -> bool {
+    use objc2::runtime::{AnyObject, Bool};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app
+        .windows()
+        .iter()
+        .find(|w| w.title().to_string() == title)
+    else {
+        return false;
+    };
+    unsafe {
+        // NSStatusWindowLevel: above other apps' floating windows.
+        let _: () = objc2::msg_send![&window, setLevel: 25isize];
+        // CanJoinAllSpaces | FullScreenAuxiliary: shown on the current
+        // Space, even over an app in full screen.
+        let behavior: usize = (1 << 0) | (1 << 8);
+        let _: () = objc2::msg_send![&window, setCollectionBehavior: behavior];
+        window.orderFrontRegardless();
+        if activate {
+            let _: () = objc2::msg_send![&app, activateIgnoringOtherApps: Bool::YES];
+            let _: () =
+                objc2::msg_send![&window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        }
+    }
+    true
+}
+
+pub fn frontmost_app() -> Option<String> {
+    use objc2::runtime::AnyObject;
+    unsafe {
+        let ws: *mut AnyObject = objc2::msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
+        let app: *mut AnyObject = objc2::msg_send![ws, frontmostApplication];
+        if app.is_null() {
+            return None;
+        }
+        let name: *mut NSString = objc2::msg_send![app, localizedName];
+        name.as_ref().map(|n| n.to_string())
+    }
+}
+
 pub fn monitors() -> Vec<Monitor> {
     let Some(mtm) = MainThreadMarker::new() else {
         return vec![];

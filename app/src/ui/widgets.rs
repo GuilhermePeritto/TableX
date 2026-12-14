@@ -183,20 +183,61 @@ pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
 
 /// Red pill button ("Encerrar").
 pub fn danger_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
-    let font = theme::medium(14.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(format!("{icon}  {text}"), font, Color32::WHITE);
-    let size = vec2(galley.size().x + 32.0, 34.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() {
+    let size = danger_size(ui, icon, text);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    danger_pill(ui, rect, icon, text)
+}
+
+const PILL_FONT: f32 = 14.0;
+const PILL_GAP: f32 = 7.0;
+
+/// Size of a [`danger_button`] with this label.
+pub fn danger_size(ui: &Ui, icon: &str, text: &str) -> Vec2 {
+    let p = ui.painter();
+    let icon_w = p
+        .layout_no_wrap(
+            icon.to_string(),
+            theme::icon(PILL_FONT + 2.0),
+            Color32::WHITE,
+        )
+        .size()
+        .x;
+    let text_w = p
+        .layout_no_wrap(text.to_string(), theme::medium(PILL_FONT), Color32::WHITE)
+        .size()
+        .x;
+    vec2(icon_w + PILL_GAP + text_w + 32.0, 34.0)
+}
+
+/// Red pill in `rect`: icon and text centered as one group, each on the
+/// vertical center (their fonts have different metrics).
+pub fn danger_pill(ui: &mut Ui, rect: Rect, icon: &str, text: &str) -> Response {
+    let resp = ui.interact(rect, ui.scope_id().with(("danger", text)), Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        theme::RED
+    } else if resp.hovered() {
         theme::RED_HOVER
     } else {
         theme::RED
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same((rect.height() / 2.0) as u8), fill);
+    let icon_g = p.layout_no_wrap(
+        icon.to_string(),
+        theme::icon(PILL_FONT + 2.0),
+        Color32::WHITE,
+    );
+    let text_g = p.layout_no_wrap(text.to_string(), theme::medium(PILL_FONT), Color32::WHITE);
+    let total = icon_g.size().x + PILL_GAP + text_g.size().x;
+    let x = rect.center().x - total / 2.0;
+    let cy = rect.center().y;
+    let icon_w = icon_g.size().x;
+    p.galley(pos2(x, cy - icon_g.size().y / 2.0), icon_g, Color32::WHITE);
+    p.galley(
+        pos2(x + icon_w + PILL_GAP, cy - text_g.size().y / 2.0),
+        text_g,
+        Color32::WHITE,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

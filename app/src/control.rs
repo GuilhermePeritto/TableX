@@ -216,6 +216,15 @@ impl Shared {
     }
 }
 
+/// What was sent to the remote, for the periodic log.
+#[derive(Default)]
+struct SentCounts {
+    keys: u64,
+    mouse: u64,
+    buttons: u64,
+    scroll: u64,
+}
+
 pub struct RemoteControl {
     grabber: Box<dyn InputGrabber>,
     grab: GrabSwitch,
@@ -223,6 +232,9 @@ pub struct RemoteControl {
     hotkey: Arc<AtomicBool>,
     was_grabbing: bool,
     send: Arc<dyn Fn(Control) + Send + Sync>,
+    sent: Arc<Mutex<SentCounts>>,
+    last_log: std::time::Instant,
+    last_keys: (u64, u64, u64, u64),
 }
 
 impl RemoteControl {
@@ -241,7 +253,20 @@ impl RemoteControl {
         let grab = GrabSwitch::default();
         let mut grabber = tablex_input::grabber()?;
         let (sh, hk, tx, sw) = (shared.clone(), hotkey.clone(), send.clone(), grab.clone());
-        let input = move |ev: InputEvent| tx(Control::Input(ev));
+        let sent = Arc::new(Mutex::new(SentCounts::default()));
+        let counts = sent.clone();
+        let input = move |ev: InputEvent| {
+            if let Ok(mut c) = counts.lock() {
+                match ev {
+                    InputEvent::Key { .. } => c.keys += 1,
+                    InputEvent::MouseAbs { .. } | InputEvent::MouseRel { .. } => c.mouse += 1,
+                    InputEvent::Button { .. } => c.buttons += 1,
+                    InputEvent::Scroll { .. } => c.scroll += 1,
+                    InputEvent::ReleaseAll => {}
+                }
+            }
+            tx(Control::Input(ev))
+        };
         grabber.start(
             grab.clone(),
             Box::new(move |local| {
@@ -364,6 +389,9 @@ impl RemoteControl {
             hotkey,
             was_grabbing: false,
             send,
+            sent,
+            last_log: std::time::Instant::now(),
+            last_keys: tablex_input::stats::snapshot(),
         })
     }
 
@@ -403,6 +431,46 @@ impl RemoteControl {
             self.shared.lock().unwrap().pressed.clear();
         }
         self.was_grabbing = viewer_focused;
+        self.log_activity(viewer_focused);
+    }
+
+    /// Windows showing the remote screen (native ids): keys go remote while
+    /// one of them is in front, decided by the hook at each key.
+    pub fn set_key_targets(&self, enabled: bool, targets: Vec<u64>) {
+        self.grab.set_targets(enabled, targets);
+    }
+
+    /// Keys are going to the remote right now.
+    pub fn keys_remote(&self) -> bool {
+        self.grab.wants_keys(tablex_render::foreground_id())
+    }
+
+    /// Every 2 s with activity: what the hooks saw and what was sent (which
+    /// keys is never logged).
+    fn log_activity(&mut self, grabbing: bool) {
+        if self.last_log.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        self.last_log = std::time::Instant::now();
+        let now = tablex_input::stats::snapshot();
+        let (g, p, u) = (
+            now.0 - self.last_keys.0,
+            now.1 - self.last_keys.1,
+            now.2 - self.last_keys.2,
+        );
+        self.last_keys = now;
+        let sent = std::mem::take(&mut *self.sent.lock().unwrap());
+        if g + p + u + sent.keys + sent.mouse + sent.buttons + sent.scroll > 0 {
+            tracing::info!(
+                "input: keyboard → {}; hook keys grabbed {g}, left local {p}, unmapped {u}; \
+                 sent {} keys, {} mouse moves, {} buttons, {} scrolls",
+                if grabbing { "remote" } else { "local" },
+                sent.keys,
+                sent.mouse,
+                sent.buttons,
+                sent.scroll
+            );
+        }
     }
 
     /// The switch hotkey was pressed since the last call.
