@@ -40,6 +40,10 @@ pub fn run(handle: PeerHandle, settings: Settings) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TableX")
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon.png"))
+                    .unwrap_or_default(),
+            ))
             .with_inner_size(MAIN_SIZE)
             .with_min_inner_size([760.0, 420.0])
             .with_decorations(false)
@@ -142,6 +146,12 @@ pub struct App {
     overlay_since: Instant,
     overlay_top: overlay::AutoHide,
     overlay_bottom: overlay::AutoHide,
+    /// This user ended the session (no "the other side ended it" message).
+    ending_locally: bool,
+    /// Floating message and when it appeared.
+    toast: Option<(String, Instant)>,
+    /// When the pending access request arrived.
+    request_since: Instant,
     /// Dragging the toolbar: cursor offset from its left edge.
     toolbar_drag: Option<f32>,
     /// The KVM hotkey handed the screen back to the local desktop.
@@ -184,6 +194,9 @@ impl App {
             overlay_top: overlay::AutoHide::new(Instant::now()),
             overlay_bottom: overlay::AutoHide::new(Instant::now()),
             toolbar_drag: None,
+            request_since: Instant::now(),
+            ending_locally: false,
+            toast: None,
             kvm_local: false,
             notice: None,
             missing_permissions: Vec::new(),
@@ -277,7 +290,8 @@ impl App {
         } else {
             vec![]
         };
-        let focused = self.input_enabled && self.viewers.iter().any(|v| v.window.has_focus());
+        let focused = self.input_enabled
+            && (self.viewers.iter().any(|v| v.window.has_focus()) || overlay::overlay_focused(ctx));
         // Remote screens not shown here (the Mac's own screen when this
         // machine's monitors are its extra screens): the mouse crosses there.
         let shown: Vec<u32> = self.viewers.iter().map(|v| v.display_id).collect();
@@ -416,6 +430,30 @@ impl App {
         })
     }
 
+    /// This user ends the session in which this machine controls another.
+    pub fn end_control(&mut self) {
+        self.ending_locally = true;
+        self.send(Command::StopControl);
+    }
+
+    /// This user stops being controlled.
+    pub fn end_sharing(&mut self) {
+        self.ending_locally = true;
+        self.send(Command::StopSharing);
+    }
+
+    fn remote_name(&self) -> String {
+        self.remote
+            .as_ref()
+            .map_or("O outro dispositivo".to_string(), |r| r.0.name.clone())
+    }
+
+    /// Floating message on screen (seen even with TableX in the background).
+    fn toast(&mut self, text: String) {
+        self.status = Some((false, text.clone()));
+        self.toast = Some((text, Instant::now()));
+    }
+
     fn cancel_connect(&mut self) {
         self.send(Command::CancelConnect);
         self.mode = Mode::Idle;
@@ -444,13 +482,14 @@ impl App {
                     self.remote = Some((info, addr, code));
                 }
                 Event::Disconnected => {
+                    let active = !matches!(self.mode, Mode::Idle) || self.sharing.is_some();
+                    let name = self.remote_name();
                     self.remote = None;
                     self.close_viewers();
-                    let active = !matches!(self.mode, Mode::Idle) || self.sharing.is_some();
                     self.mode = Mode::Idle;
                     self.sharing = None;
-                    if active && self.settings.notify_session_end {
-                        self.status = Some((false, "A sessão foi encerrada".into()));
+                    if active && !std::mem::take(&mut self.ending_locally) {
+                        self.toast(format!("{name} se desconectou. A sessão foi encerrada."));
                     }
                 }
                 Event::Controlling(streams) => {
@@ -488,14 +527,26 @@ impl App {
                 }
                 Event::StoppedViewing => {
                     self.close_viewers();
-                    if matches!(self.mode, Mode::Controlling { .. } | Mode::Connecting) {
+                    let was = matches!(self.mode, Mode::Controlling { .. });
+                    if was || matches!(self.mode, Mode::Connecting) {
                         self.mode = Mode::Idle;
                     }
+                    if was && !std::mem::take(&mut self.ending_locally) {
+                        let name = self.remote_name();
+                        self.toast(format!("{name} encerrou a sessão."));
+                    }
+                    self.ending_locally = false;
                 }
                 Event::StoppedSharing => {
-                    if self.sharing.take().is_some() && self.settings.notify_session_end {
-                        self.status = Some((false, "O compartilhamento foi encerrado".into()));
+                    let was = self.sharing.take();
+                    if let Some(info) = was {
+                        if !std::mem::take(&mut self.ending_locally) {
+                            self.toast(format!("{} encerrou a sessão.", info.with));
+                        } else if self.settings.notify_session_end {
+                            self.status = Some((false, "O compartilhamento foi encerrado".into()));
+                        }
                     }
+                    self.ending_locally = false;
                 }
                 Event::IncomingRequest { from, code } => {
                     if self.settings.notify_requests {
@@ -505,6 +556,7 @@ impl App {
                             egui::UserAttentionType::Critical,
                         ));
                     }
+                    self.request_since = Instant::now();
                     self.dialog = Some(Dialog::Incoming { from, code });
                 }
                 Event::DismissRequest => {
@@ -587,7 +639,7 @@ impl App {
                 }
                 Err(e) => {
                     self.error(format!("Não foi possível abrir o visualizador: {e}"));
-                    self.send(Command::StopControl);
+                    self.end_control();
                     self.close_viewers();
                     return;
                 }
@@ -610,7 +662,9 @@ impl App {
         // even when TableX is hidden behind other apps.
         if let Some(Dialog::Incoming { from, code }) = &self.dialog {
             let (from, code) = (from.clone(), code.clone());
-            if let Some(accept) = floating::request_window(ctx, &self.gfx, &from, &code) {
+            if let Some(accept) =
+                floating::request_window(ctx, &self.gfx, &from, &code, self.request_since)
+            {
                 self.send(Command::Answer(accept));
                 self.dialog = None;
             }
@@ -796,6 +850,13 @@ pub fn format_duration(d: Duration) -> String {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Tell the other machine before going away.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(Command::Shutdown(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0] // transparent: the window shape is painted by us
     }
@@ -816,7 +877,7 @@ impl eframe::App for App {
 
         // Closing a viewer window ends the control session.
         if !self.viewers.is_empty() && self.viewers.iter().any(|v| !v.window.is_open()) {
-            self.send(Command::StopControl);
+            self.end_control();
             self.close_viewers();
         }
         if !matches!(self.mode, Mode::Idle) || self.sharing.is_some() {
@@ -856,7 +917,16 @@ impl eframe::App for App {
         self.update_remote_control(&ctx);
         if let Some(info) = &self.sharing {
             if floating::sharing_badge(&ctx, &info.with, info.since) {
-                self.send(Command::StopSharing);
+                self.end_sharing();
+            }
+        }
+        if let Some((text, since)) = &self.toast {
+            if since.elapsed() < Duration::from_secs(6) && self.settings.notify_session_end {
+                if floating::toast(&ctx, text) {
+                    self.toast = None;
+                }
+            } else {
+                self.toast = None;
             }
         }
 

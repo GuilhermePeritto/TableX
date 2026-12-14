@@ -31,8 +31,16 @@ fn app() -> Result<(), String> {
     run(Command::new(cargo)
         .args(["build", "--release", "-p", "tablex"])
         .current_dir(&root))?;
-    let exe = if cfg!(windows) { "tablex.exe" } else { "tablex" };
-    let out = if cfg!(windows) { "TableX.exe" } else { "tablex" };
+    let exe = if cfg!(windows) {
+        "tablex.exe"
+    } else {
+        "tablex"
+    };
+    let out = if cfg!(windows) {
+        "TableX.exe"
+    } else {
+        "tablex"
+    };
     std::fs::create_dir_all(root.join("dist")).map_err(|e| e.to_string())?;
     std::fs::copy(
         root.join("target/release").join(exe),

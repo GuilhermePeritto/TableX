@@ -391,6 +391,12 @@ impl RemoteControl {
             }
         }
         self.grab.set(viewer_focused);
+        if self.was_grabbing != viewer_focused {
+            tracing::info!(
+                "keyboard → {}",
+                if viewer_focused { "remote" } else { "local" }
+            );
+        }
         if self.was_grabbing && !viewer_focused {
             // Keys held when focus left would stay down on the remote.
             (self.send)(Control::Input(InputEvent::ReleaseAll));

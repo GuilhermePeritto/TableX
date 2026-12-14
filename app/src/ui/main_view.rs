@@ -8,7 +8,7 @@ use egui_phosphor::regular as ph;
 
 use super::widgets::{self, card_frame, option_row, section_title, toggle};
 use super::{App, Dialog, Mode, Page, chrome_action, format_duration, theme};
-use crate::peer::{Command, os_label};
+use crate::peer::os_label;
 use crate::permissions::{self, Permission};
 use crate::settings::Quality;
 
@@ -673,7 +673,7 @@ fn connect_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
             if widgets::primary_button(ui, &app.gfx, ph::STOP, "Encerrar sessão", width, 52.0)
                 .clicked()
             {
-                app.send(Command::StopControl);
+                app.end_control();
             }
         }
         Mode::Connecting => {

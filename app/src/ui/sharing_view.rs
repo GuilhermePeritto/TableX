@@ -8,7 +8,6 @@ use egui_phosphor::regular as ph;
 
 use super::widgets::{self, toggle};
 use super::{App, Mode, SharingInfo, chrome_action, format_duration, theme};
-use crate::peer::Command;
 
 pub fn show(app: &mut App, ui: &mut Ui, rect: Rect) {
     let Some(SharingInfo { since, with }) = &app.sharing else {
@@ -102,7 +101,7 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect) {
     )));
     let w = col.available_width();
     if stop_button(&mut col, w, "Parar compartilhamento").clicked() {
-        app.send(Command::StopSharing);
+        app.end_sharing();
     }
     col.add_space(26.0);
     let (line, _) = col.allocate_exact_size(vec2(w, 1.0), Sense::hover());
@@ -354,7 +353,7 @@ pub fn show_controlling(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
     col.add_space(14.0);
     if stop_button(&mut col, w, "Encerrar sessão").clicked() {
-        app.send(Command::StopControl);
+        app.end_control();
     }
     col.add_space(18.0);
     col.vertical_centered(|ui| {

@@ -13,7 +13,6 @@ use egui_phosphor::regular as ph;
 use super::widgets::{self, toggle};
 use super::{App, Mode, format_duration, theme};
 use crate::media::Snapshot;
-use crate::peer::Command;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
@@ -69,9 +68,22 @@ fn floating(id: &str, pos: egui::Pos2, size: egui::Vec2) -> (ViewportId, Viewpor
             .with_has_shadow(false)
             .with_taskbar(false)
             .with_always_on_top()
+            // Never take the focus from the remote screen: keys only go to
+            // the remote while its window is focused.
+            .with_active(false)
             .with_position(pos)
             .with_inner_size(size),
     )
+}
+
+/// Ids of the floating toolbars.
+pub const OVERLAY_IDS: [&str; 3] = ["tablex-toolbar", "tablex-audio", "tablex-zoom"];
+
+/// One of the toolbars has the keyboard focus (after a click on it).
+pub fn overlay_focused(ctx: &egui::Context) -> bool {
+    OVERLAY_IDS
+        .iter()
+        .any(|id| ctx.input_for(ViewportId::from_hash_of(*id), |i| i.focused))
 }
 
 fn separator(ui: &mut Ui) {
@@ -459,7 +471,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     if actions.stop {
-        app.send(Command::StopControl);
+        app.end_control();
+        return;
+    }
+    // A click on a toolbar focuses it; hand the focus back to the remote
+    // screen once the click is over, so typing keeps going to the remote.
+    let pressed = ctx.input(|i| i.pointer.any_down());
+    if app.toolbar_drag.is_none() && !pressed && overlay_focused(ctx) {
+        if let Some(v) = app.viewers.first() {
+            v.window.focus();
+        }
     }
 }
 

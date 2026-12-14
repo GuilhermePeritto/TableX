@@ -136,12 +136,19 @@ impl Peer {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"bye");
     }
+
+    /// Closes every connection and waits (up to `timeout`) until the peers
+    /// were told, so they end their sessions now instead of timing out.
+    pub async fn shutdown(&self, timeout: Duration) {
+        self.close();
+        let _ = tokio::time::timeout(timeout, self.endpoint.wait_idle()).await;
+    }
 }
 
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(2)));
-    t.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
+    t.max_idle_timeout(Some(Duration::from_secs(6).try_into().unwrap()));
     // Datagrams are congestion controlled too. The large initial window lets
     // the first keyframe out at once on a LAN. (quinn's BBR would react to
     // queuing delay, but it is marked experimental; senders already avoid

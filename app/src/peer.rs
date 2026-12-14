@@ -39,6 +39,9 @@ pub enum Command {
     SetQuality(Quality),
     /// Sync the clipboard with the other machine during sessions.
     SetClipboardSync(bool),
+    /// The app is quitting: end the sessions, tell the other side, then
+    /// signal `done`.
+    Shutdown(mpsc::Sender<()>),
     /// Next control requests ask for extra screens on these monitors.
     SetExtend(Option<tablex_proto::ExtendRequest>),
     /// The UI opened the viewer windows for the streams it was given.
@@ -765,6 +768,20 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
         }
         Command::SetClipboardSync(on) => {
             st.sync_clipboard = on;
+            vec![]
+        }
+        Command::Shutdown(done) => {
+            let mut actions = st.session.stop_controlling();
+            actions.extend(st.session.stop_sharing());
+            apply(actions, st, ctx).await;
+            // Let the stop messages go out, then close the connection: the
+            // other side ends its session at once (no 6 s timeout).
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Some(l) = &st.link {
+                l.close();
+            }
+            peer.shutdown(Duration::from_millis(500)).await;
+            let _ = done.send(());
             vec![]
         }
         Command::SetExtend(extend) => {

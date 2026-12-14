@@ -18,6 +18,7 @@ const BADGE: egui::Vec2 = egui::Vec2::new(430.0, 52.0);
 
 fn builder(title: &str, pos: egui::Pos2, size: egui::Vec2) -> ViewportBuilder {
     ViewportBuilder::default()
+        .with_active(false)
         .with_title(title)
         .with_decorations(false)
         .with_transparent(true)
@@ -47,12 +48,30 @@ fn card(ui: &mut Ui, rect: Rect) {
 }
 
 /// "X wants to control this device": returns the answer once clicked.
-pub fn request_window(ctx: &egui::Context, gfx: &Gfx, from: &str, code: &str) -> Option<bool> {
+/// `since`: when the request arrived (the window grabs the focus at first,
+/// even with TableX behind other apps).
+pub fn request_window(
+    ctx: &egui::Context,
+    gfx: &Gfx,
+    from: &str,
+    code: &str,
+    since: Instant,
+) -> Option<bool> {
     let pos = ((screen(ctx) - REQUEST) / 2.0).to_pos2();
+    let id = ViewportId::from_hash_of("tablex-request");
     let mut answer = None;
+    if since.elapsed() < std::time::Duration::from_millis(1500) && !ctx.input_for(id, |i| i.focused)
+    {
+        ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        ctx.send_viewport_cmd_to(
+            id,
+            egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+        );
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("tablex-request"),
-        builder("TableX — Pedido de acesso", pos, REQUEST),
+        id,
+        builder("TableX — Pedido de acesso", pos, REQUEST).with_active(true),
         |ui, _| {
             let rect = ui.max_rect();
             card(ui, rect);
@@ -165,4 +184,54 @@ pub fn sharing_badge(ctx: &egui::Context, with: &str, since: Instant) -> bool {
     );
     ctx.request_repaint_after(std::time::Duration::from_secs(1));
     stop
+}
+
+/// Short message in the bottom-right corner (session ended by the other
+/// side, connection lost). Returns true when dismissed.
+pub fn toast(ctx: &egui::Context, text: &str) -> bool {
+    let s = screen(ctx);
+    let size = vec2(BADGE.x, BADGE.y);
+    let pos = pos2(s.x - size.x - 24.0, s.y - size.y - 96.0 - BADGE.y - 12.0);
+    let mut close = false;
+    ctx.show_viewport_immediate(
+        ViewportId::from_hash_of("tablex-toast"),
+        builder("TableX", pos, size),
+        |ui, _| {
+            let rect = ui.max_rect();
+            let r = CornerRadius::same((rect.height() / 2.0) as u8);
+            ui.painter()
+                .rect_filled(rect, r, Color32::from_rgba_premultiplied(20, 17, 36, 240));
+            ui.painter().rect_stroke(
+                rect,
+                r,
+                Stroke::new(1.0, theme::WINDOW_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let p = ui.painter();
+            p.text(
+                pos2(rect.left() + 26.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                ph::INFO,
+                theme::icon(20.0),
+                theme::ACCENT_SOFT,
+            );
+            p.text(
+                pos2(rect.left() + 46.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                theme::medium(13.5),
+                theme::TEXT,
+            );
+            let x = Rect::from_center_size(
+                pos2(rect.right() - 28.0, rect.center().y),
+                vec2(32.0, 32.0),
+            );
+            let mut b = ui.new_child(egui::UiBuilder::new().max_rect(x));
+            if widgets::icon_button(&mut b, ph::X, 32.0, false).clicked() {
+                close = true;
+            }
+        },
+    );
+    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    close
 }

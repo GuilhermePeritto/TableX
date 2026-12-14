@@ -21,11 +21,7 @@ fn main() -> anyhow::Result<()> {
             windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("bench") {
@@ -62,4 +58,29 @@ fn main() -> anyhow::Result<()> {
         }
     }
     ui::run(handle, settings)
+}
+
+/// Logs to the terminal and to `tablex.log` in the data folder (overwritten
+/// at each start), so a session can be diagnosed when the app was opened
+/// from the Dock / Start menu.
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{EnvFilter, fmt};
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let file = settings::data_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::File::create(dir.join("tablex.log")).ok()
+    });
+    let file_layer = file.map(|f| {
+        fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer())
+        .with(file_layer)
+        .init();
 }
