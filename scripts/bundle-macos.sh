@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds dist/TableX.app (release, this Mac's architecture) and signs it.
+# Builds dist/TableX.app (release, this Mac's architecture), signs it and
+# packs it into dist/TableX-<version>.dmg (drag to Applications).
 #
 #   scripts/bundle-macos.sh
 #   TABLEX_SIGN_IDENTITY="Apple Development: ..." scripts/bundle-macos.sh
@@ -52,8 +53,21 @@ IDENTITY="${TABLEX_SIGN_IDENTITY:--}"
 codesign --force --deep --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
+# Disk image: the app plus a link to /Applications to drag it onto.
+DMG="dist/TableX-$VERSION.dmg"
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+rm -f "$DMG"
+hdiutil create -quiet -volname "TableX" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
+if [ "$IDENTITY" != "-" ]; then
+    codesign --force --sign "$IDENTITY" "$DMG"
+fi
+
 echo
 echo "Pronto: $APP"
+echo "Instalador: $DMG"
 if [ "$IDENTITY" = "-" ]; then
     echo "Assinado ad hoc: as permissões precisam ser concedidas de novo a cada build."
 fi

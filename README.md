@@ -28,7 +28,7 @@ Cada crate de plataforma tem um trait comum em `lib.rs` e uma implementação em
 ## Gerar o app do Mac
 
 ```sh
-cargo app                      # gera dist/TableX.app (no Windows: dist/TableX.exe)
+cargo app                      # gera dist/TableX.app e dist/TableX-<versão>.dmg (no Windows: dist/TableX.exe)
 open dist/TableX.app
 ```
 

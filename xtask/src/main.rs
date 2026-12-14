@@ -1,5 +1,5 @@
 //! `cargo app`: builds the app for this OS into `dist/`.
-//! - macOS: `dist/TableX.app` (see `scripts/bundle-macos.sh`);
+//! - macOS: `dist/TableX.app` and `dist/TableX-<version>.dmg` (see `scripts/bundle-macos.sh`);
 //! - Windows: `dist/TableX.exe`.
 
 use std::path::{Path, PathBuf};
