@@ -5,10 +5,10 @@
 #   scripts/bundle-macos.sh
 #   TABLEX_SIGN_IDENTITY="Apple Development: ..." scripts/bundle-macos.sh
 #
-# Without an identity the app is signed ad hoc: it runs, but macOS ties the
-# Screen Recording / Accessibility permissions to that exact build, so they
-# must be granted again after every rebuild. With a certificate (list them
-# with `security find-identity -v -p codesigning`) they survive rebuilds.
+# Without an identity the app is signed ad hoc, identified by its bundle id
+# so the Screen Recording / Accessibility permissions survive rebuilds.
+# With a certificate (list them with `security find-identity -v -p
+# codesigning`) the signature is a real one.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -52,7 +52,15 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 
 IDENTITY="${TABLEX_SIGN_IDENTITY:--}"
-codesign --force --deep --sign "$IDENTITY" "$APP"
+if [ "$IDENTITY" = "-" ]; then
+    # Ad hoc signatures are identified by the exact build (cdhash), so macOS
+    # would forget the permissions at every rebuild. Identify the app by its
+    # bundle id instead: permissions granted once keep working.
+    codesign --force --deep --sign - \
+        --requirements '=designated => identifier "app.tablex.TableX"' "$APP"
+else
+    codesign --force --deep --sign "$IDENTITY" "$APP"
+fi
 codesign --verify --strict "$APP"
 
 # Disk image: the app plus a link to /Applications to drag it onto.
@@ -71,5 +79,5 @@ echo
 echo "Pronto: $APP"
 echo "Instalador: $DMG"
 if [ "$IDENTITY" = "-" ]; then
-    echo "Assinado ad hoc: as permissões precisam ser concedidas de novo a cada build."
+    echo "Assinado ad hoc (identificado por app.tablex.TableX)."
 fi
