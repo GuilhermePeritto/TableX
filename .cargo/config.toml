@@ -1,0 +1,3 @@
+[alias]
+# `cargo app`: builds the installable app for this OS into dist/.
+app = "run -q -p xtask -- app"

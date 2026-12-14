@@ -1,0 +1,59 @@
+#!/bin/sh
+# Builds dist/TableX.app (release, this Mac's architecture) and signs it.
+#
+#   scripts/bundle-macos.sh
+#   TABLEX_SIGN_IDENTITY="Apple Development: ..." scripts/bundle-macos.sh
+#
+# Without an identity the app is signed ad hoc: it runs, but macOS ties the
+# Screen Recording / Accessibility permissions to that exact build, so they
+# must be granted again after every rebuild. With a certificate (list them
+# with `security find-identity -v -p codesigning`) they survive rebuilds.
+set -eu
+
+cd "$(dirname "$0")/.."
+CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+[ -x "$CARGO" ] || CARGO=cargo
+
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+APP=dist/TableX.app
+
+"$CARGO" build --release -p tablex
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp target/release/tablex "$APP/Contents/MacOS/TableX"
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>TableX</string>
+    <key>CFBundleDisplayName</key><string>TableX</string>
+    <key>CFBundleIdentifier</key><string>app.tablex.TableX</string>
+    <key>CFBundleExecutable</key><string>TableX</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>O TableX encontra e conecta outros dispositivos na sua rede local.</string>
+    <key>NSBonjourServices</key>
+    <array><string>_tablex._udp</string></array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>O TableX envia o microfone deste computador para o dispositivo controlado.</string>
+</dict>
+</plist>
+EOF
+
+IDENTITY="${TABLEX_SIGN_IDENTITY:--}"
+codesign --force --deep --sign "$IDENTITY" "$APP"
+codesign --verify --strict "$APP"
+
+echo
+echo "Pronto: $APP"
+if [ "$IDENTITY" = "-" ]; then
+    echo "Assinado ad hoc: as permissões precisam ser concedidas de novo a cada build."
+fi

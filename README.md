@@ -25,6 +25,18 @@ input, em LAN cabeada.
 Cada crate de plataforma tem um trait comum em `lib.rs` e uma implementação em
 `macos.rs` / `win.rs`.
 
+## Gerar o app do Mac
+
+```sh
+cargo app                      # gera dist/TableX.app (no Windows: dist/TableX.exe)
+open dist/TableX.app
+```
+
+Copie `dist/TableX.app` para `/Applications` se quiser. Sem certificado o app é
+assinado ad hoc e o macOS pede as permissões (Gravação de Tela, Acessibilidade)
+de novo a cada build; com um certificado Apple Development elas ficam:
+`TABLEX_SIGN_IDENTITY="Apple Development: …" cargo app`.
+
 ## Rodar
 
 ```sh
