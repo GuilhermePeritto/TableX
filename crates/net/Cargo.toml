@@ -1,0 +1,20 @@
+[package]
+name = "tablex-net"
+description = "Symmetric QUIC transport: every peer both listens and connects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tablex-proto.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+reed-solomon-erasure = "6"
+mdns-sd = "0.23.0"

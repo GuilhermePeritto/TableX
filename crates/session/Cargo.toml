@@ -1,0 +1,10 @@
+[package]
+name = "tablex-session"
+description = "Peer session state machine and clock sync, identical on every OS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tablex-proto.workspace = true

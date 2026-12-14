@@ -1,0 +1,524 @@
+//! Video pipelines, identical on every OS (the platform work lives behind the
+//! capture/codec/render traits).
+//!
+//! Sharing:  capture → encode → FEC shards → datagrams
+//! Viewing:  datagrams → reassemble → decode → present
+//!
+//! Nothing is queued on the hot path: a captured frame that arrives while the
+//! encoder is busy is skipped, and decoded frames are presented immediately.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+use tablex_capture::{GpuFrame, ScreenCapturer};
+use tablex_net::DatagramHandle;
+use tablex_net::fec::{FrameMeta, Output, Reassembler, Sharder};
+use tablex_proto::clock::{ClockSync, now_us};
+use tablex_proto::video::flags;
+use tablex_proto::{Control, StreamParams};
+use tablex_render::{Presenter, ViewControls};
+
+/// Datagram payload size (fits a 1500-byte Ethernet MTU with QUIC overhead).
+const DATAGRAM: usize = 1200;
+const FEC_PERCENT: usize = 20;
+
+/// Screen source: the real capturer, or the synthetic test pattern when
+/// `TABLEX_SYNTHETIC=1` (development without screen-recording permission).
+pub fn capture_source() -> anyhow::Result<Box<dyn ScreenCapturer>> {
+    if std::env::var_os("TABLEX_SYNTHETIC").is_some() {
+        if let Some(c) = tablex_capture::test_pattern() {
+            return Ok(c);
+        }
+    }
+    Ok(tablex_capture::platform()?)
+}
+
+// ------------------------------------------------------------------ stats
+
+#[derive(Default)]
+struct StatsInner {
+    /// capture → present, microseconds, last few seconds.
+    latency: VecDeque<u32>,
+    frames: VecDeque<(u64, usize)>, // (presented at, bytes)
+    lost: u64,
+}
+
+/// Viewer-side statistics, shown in the UI.
+#[derive(Default)]
+pub struct Stats(Mutex<StatsInner>);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Snapshot {
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub fps: f32,
+    pub mbps: f32,
+    pub lost: u64,
+}
+
+impl Stats {
+    fn record(&self, latency_us: u64, bytes: usize) {
+        let now = now_us();
+        let mut s = self.0.lock().unwrap();
+        s.latency.push_back(latency_us.min(u32::MAX as u64) as u32);
+        if s.latency.len() > 600 {
+            s.latency.pop_front();
+        }
+        s.frames.push_back((now, bytes));
+        while s.frames.front().is_some_and(|(t, _)| now - t > 1_000_000) {
+            s.frames.pop_front();
+        }
+    }
+
+    fn lost(&self, n: u32) {
+        self.0.lock().unwrap().lost += n as u64;
+    }
+
+    pub fn reset(&self) {
+        *self.0.lock().unwrap() = StatsInner::default();
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let s = self.0.lock().unwrap();
+        let mut v: Vec<u32> = s.latency.iter().copied().collect();
+        v.sort_unstable();
+        let pct = |p: f32| {
+            v.get(((v.len().max(1) - 1) as f32 * p) as usize)
+                .map_or(0.0, |&x| x as f32 / 1000.0)
+        };
+        let now = now_us();
+        let recent: Vec<_> = s
+            .frames
+            .iter()
+            .filter(|(t, _)| now - t <= 1_000_000)
+            .collect();
+        Snapshot {
+            p50_ms: pct(0.5),
+            p95_ms: pct(0.95),
+            fps: recent.len() as f32,
+            mbps: recent.iter().map(|(_, b)| *b as f32).sum::<f32>() * 8.0 / 1e6,
+            lost: s.lost,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sharing
+
+/// Called from media threads when a pipeline dies (shown to the user).
+pub type OnError = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Above this many bytes waiting in the datagram send buffer, new frames are
+/// skipped *before* encoding (so no reference is broken) instead of queued.
+const MAX_SEND_BACKLOG: usize = 128 * 1024;
+
+pub struct Sharing {
+    stop: Arc<AtomicBool>,
+    capturers: Vec<Box<dyn ScreenCapturer>>,
+    threads: Vec<JoinHandle<()>>,
+    keyframe: HashMap<u32, Arc<AtomicBool>>,
+}
+
+impl Sharing {
+    pub fn start(
+        streams: &[StreamParams],
+        out: DatagramHandle,
+        on_error: OnError,
+        control: Arc<dyn Fn(Control) + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut sharing = Sharing {
+            stop: stop.clone(),
+            capturers: vec![],
+            threads: vec![],
+            keyframe: HashMap::new(),
+        };
+        for (index, params) in streams.iter().enumerate() {
+            let force_key = Arc::new(AtomicBool::new(true));
+            sharing
+                .keyframe
+                .insert(params.display_id, force_key.clone());
+
+            let (tx, rx) = mpsc::sync_channel::<GpuFrame>(1);
+            let mut capturer = capture_source()?;
+            let params_enc = params.clone();
+            let out = out.clone();
+            let on_error = on_error.clone();
+            let stop = stop.clone();
+            let thread = std::thread::Builder::new()
+                .name(format!("tablex-encode-{index}"))
+                .spawn(move || {
+                    if let Err(e) =
+                        encode_loop(index as u8, &params_enc, rx, &out, force_key, &stop)
+                    {
+                        if !out.is_closed() {
+                            tracing::error!(
+                                "encoder for display {} stopped: {e}",
+                                params_enc.display_id
+                            );
+                            on_error(format!("O envio de vídeo parou: {e}"));
+                        }
+                    }
+                })?;
+            capturer.start(
+                params,
+                Box::new(move |frame| {
+                    // Encoder busy → skip this frame rather than queue it.
+                    let _ = tx.try_send(frame);
+                }),
+            )?;
+            sharing.capturers.push(capturer);
+            sharing.threads.push(thread);
+        }
+        // Pointer shape for the viewer's local cursor (sent only on change).
+        let stop_cursor = stop.clone();
+        sharing.threads.push(
+            std::thread::Builder::new()
+                .name("tablex-cursor".into())
+                .spawn(move || {
+                    let mut watcher = tablex_capture::cursor::CursorWatcher::default();
+                    while !stop_cursor.load(Ordering::Relaxed) {
+                        if let Some(c) = watcher.poll() {
+                            control(Control::CursorShape {
+                                width: c.width,
+                                height: c.height,
+                                hot_x: c.hot_x,
+                                hot_y: c.hot_y,
+                                scale: c.scale,
+                                rgba: c.rgba,
+                            });
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                })?,
+        );
+        Ok(sharing)
+    }
+
+    pub fn request_keyframe(&self, display_id: u32) {
+        if let Some(flag) = self.keyframe.get(&display_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Sharing {
+    /// Blocks until the capture and encode threads end (bounded: every wait in
+    /// them has a timeout). Drop it off the async runtime ([`drop_blocking`]).
+    fn drop(&mut self) {
+        // Encode loops poll `stop`, even if a capturer keeps its sender alive.
+        self.stop.store(true, Ordering::Relaxed);
+        for c in &mut self.capturers {
+            c.stop();
+        }
+        self.capturers.clear();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Drops `value` on a blocking thread so joining media threads never stalls
+/// the network task.
+pub fn drop_blocking<T: Send + 'static>(value: T) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || drop(value))
+}
+
+fn encode_loop(
+    stream_id: u8,
+    params: &StreamParams,
+    frames: mpsc::Receiver<GpuFrame>,
+    out: &DatagramHandle,
+    force_key: Arc<AtomicBool>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let mut encoder = tablex_codec::encoder(params)?;
+    let mut sharder = Sharder::new(DATAGRAM, FEC_PERCENT);
+    // Start from the clock (ms), not 0: datagrams of a previous session still
+    // in flight carry lower ids and are discarded as old by the viewer.
+    let mut frame_id = (now_us() / 1000) as u32;
+    // Capturers only deliver frames when the screen changes. A keyframe asked
+    // for while the screen is static is made from the last captured image.
+    let mut last: Option<GpuFrame> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) || out.is_closed() {
+            return Ok(());
+        }
+        let frame = match frames.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(f) => {
+                last = Some(f.clone());
+                f
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                match &last {
+                    Some(l) if force_key.load(Ordering::Relaxed) => {
+                        let mut f = l.clone();
+                        f.capture_us = now_us(); // unchanged image, shown now
+                        f
+                    }
+                    _ => continue,
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        // The network has not drained the previous frames yet: sending more
+        // would only queue stale video. Skip this one (nothing references it).
+        if out.backlog() > MAX_SEND_BACKLOG {
+            continue;
+        }
+        let key = force_key.swap(false, Ordering::Relaxed);
+        for encoded in encoder.encode(frame, key)? {
+            let meta = FrameMeta {
+                stream_id,
+                flags: if encoded.keyframe { flags::KEYFRAME } else { 0 },
+                frame_id,
+                capture_us: encoded.capture_us,
+            };
+            frame_id = frame_id.wrapping_add(1);
+            for d in sharder.shard(&meta, &encoded.data) {
+                if let Err(e) = out.send(d) {
+                    if out.is_closed() {
+                        return Ok(()); // session ended
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- viewing
+
+pub struct Viewing {
+    stop: Arc<AtomicBool>,
+    receive: tokio::task::JoinHandle<()>,
+    decoders: Vec<JoinHandle<()>>,
+}
+
+enum Received {
+    Frame {
+        data: Vec<u8>,
+        keyframe: bool,
+        capture_us: u64,
+    },
+    /// Frames were lost: the reference chain is broken until a keyframe.
+    Lost,
+}
+
+/// Asks the sharer for a keyframe, at most once per few RTTs (a keyframe is
+/// big; asking again before the last one could arrive only adds load).
+struct KeyframeRequests {
+    display_id: u32,
+    last_us: std::sync::atomic::AtomicU64,
+    clock: Arc<Mutex<ClockSync>>,
+    send: Arc<dyn Fn(Control) + Send + Sync>,
+}
+
+impl KeyframeRequests {
+    fn request(&self) {
+        let now = now_us();
+        let rtt = self.clock.lock().unwrap().rtt_us().unwrap_or(20_000);
+        let min_gap = (rtt * 4).max(150_000);
+        let last = self.last_us.load(Ordering::Relaxed);
+        if last == 0 || now.saturating_sub(last) >= min_gap {
+            self.last_us.store(now, Ordering::Relaxed);
+            (self.send)(Control::RequestKeyframe {
+                display_id: self.display_id,
+            });
+        }
+    }
+
+    /// A keyframe arrived: the next loss may ask again right away.
+    fn satisfied(&self) {
+        self.last_us.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Viewing {
+    /// `request_keyframe` sends a control message to the sharer.
+    pub fn start(
+        streams: &[StreamParams],
+        viewers: Vec<(Box<dyn Presenter>, Arc<ViewControls>)>,
+        input: DatagramHandle,
+        clock: Arc<Mutex<ClockSync>>,
+        stats: Arc<Stats>,
+        request_keyframe: impl Fn(Control) + Send + Sync + 'static,
+        on_error: OnError,
+    ) -> anyhow::Result<Self> {
+        stats.reset();
+        let stop = Arc::new(AtomicBool::new(false));
+        let request_keyframe: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(request_keyframe);
+        let mut senders = Vec::new();
+        let mut requesters = Vec::new();
+        let mut decoders = Vec::new();
+
+        for (params, (mut presenter, controls)) in streams.iter().cloned().zip(viewers) {
+            let (tx, rx) = mpsc::channel::<Received>();
+            senders.push(tx);
+            let kf = Arc::new(KeyframeRequests {
+                display_id: params.display_id,
+                last_us: Default::default(),
+                clock: clock.clone(),
+                send: request_keyframe.clone(),
+            });
+            // The first keyframe may have been sent before this viewer was
+            // listening: ask for one now.
+            kf.request();
+            requesters.push(kf.clone());
+            let (clock, stats, stop) = (clock.clone(), stats.clone(), stop.clone());
+            let on_error = on_error.clone();
+            decoders.push(
+                std::thread::Builder::new()
+                    .name(format!("tablex-decode-{}", params.display_id))
+                    .spawn(move || {
+                        let mut decoder = match tablex_codec::decoder(&params) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                tracing::error!("decoder: {e}");
+                                return on_error(format!(
+                                    "Não foi possível decodificar o vídeo: {e}"
+                                ));
+                            }
+                        };
+                        let mut waiting_key = true;
+                        loop {
+                            // Timeout so a stop request is seen even with no traffic.
+                            let first = match rx.recv_timeout(std::time::Duration::from_millis(30))
+                            {
+                                Ok(f) => f,
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                                    if !stop.load(Ordering::Relaxed) =>
+                                {
+                                    // Zoom or window size changed while the screen is static.
+                                    if controls.take_dirty() {
+                                        let _ = presenter.redraw();
+                                    }
+                                    if waiting_key {
+                                        kf.request();
+                                    }
+                                    continue;
+                                }
+                                Err(_) => break,
+                            };
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // Everything that queued up while we were busy:
+                            // decode all of it (references), show only the newest.
+                            let mut batch = vec![first];
+                            batch.extend(rx.try_iter());
+                            let mut newest = None;
+                            for item in batch {
+                                let (data, keyframe, capture_us) = match item {
+                                    Received::Lost => {
+                                        waiting_key = true;
+                                        continue;
+                                    }
+                                    Received::Frame {
+                                        data,
+                                        keyframe,
+                                        capture_us,
+                                    } => (data, keyframe, capture_us),
+                                };
+                                if waiting_key && !keyframe {
+                                    kf.request();
+                                    continue;
+                                }
+                                waiting_key = false;
+                                match decoder.decode(&data, capture_us) {
+                                    Ok(Some(frame)) => {
+                                        newest = Some((frame, capture_us, data.len()))
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::warn!("decode: {e}");
+                                        waiting_key = true;
+                                        kf.request();
+                                    }
+                                }
+                            }
+                            let Some((frame, capture_us, bytes)) = newest else {
+                                continue;
+                            };
+                            controls.take_dirty();
+                            if let Err(e) = presenter.present(frame) {
+                                tracing::warn!("present: {e}");
+                            }
+                            // Latency is only meaningful once the clocks are synced.
+                            let clock = clock.lock().unwrap();
+                            if clock.rtt_us().is_some() {
+                                let local_capture = clock.to_local(capture_us);
+                                stats.record(now_us().saturating_sub(local_capture), bytes);
+                            }
+                        }
+                    })?,
+            );
+        }
+
+        let ids: Vec<u32> = streams.iter().map(|s| s.display_id).collect();
+        let stop_rx = stop.clone();
+        let receive = tokio::spawn(async move {
+            let mut reasm: Vec<Reassembler> = ids.iter().map(|_| Reassembler::default()).collect();
+            let lost = |i: usize, frames: u32, senders: &[mpsc::Sender<Received>]| {
+                stats.lost(frames);
+                let _ = senders[i].send(Received::Lost);
+                requesters[i].request();
+            };
+            while !stop_rx.load(Ordering::Relaxed) {
+                // Wake up regularly to give up on frames that stopped arriving.
+                let recv =
+                    tokio::time::timeout(std::time::Duration::from_millis(20), input.recv()).await;
+                let rtt = clock.lock().unwrap().rtt_us().unwrap_or(10_000);
+                let max_age = (rtt * 2).max(40_000);
+                let now = now_us();
+                for (i, r) in reasm.iter_mut().enumerate() {
+                    if let Some(Output::Lost { frames }) = r.expire(now, max_age) {
+                        lost(i, frames, &senders);
+                    }
+                }
+                let d = match recv {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(_)) => break, // connection closed
+                    Err(_) => continue,  // timeout
+                };
+                let Some(&stream) = d.first() else { continue };
+                let i = stream as usize;
+                if i >= reasm.len() {
+                    continue; // not a video shard (audio/input arrive in later phases)
+                }
+                for out in reasm[i].push(&d) {
+                    match out {
+                        Output::Lost { frames } => lost(i, frames, &senders),
+                        Output::Frame(f) => {
+                            if f.keyframe {
+                                requesters[i].satisfied();
+                            }
+                            let _ = senders[i].send(Received::Frame {
+                                data: f.data,
+                                keyframe: f.keyframe,
+                                capture_us: f.capture_us,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            receive,
+            decoders,
+        })
+    }
+}
+
+impl Drop for Viewing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.receive.abort();
+        // Decoders poll `stop`, so joining cannot hang on the receive task.
+        for t in self.decoders.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
