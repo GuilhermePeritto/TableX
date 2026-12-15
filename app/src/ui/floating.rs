@@ -1,6 +1,7 @@
 //! Small always-on-top windows outside the main window: the access request
-//! (seen even when TableX is behind other apps or minimised) and the badge
-//! that tells the person at this machine it is being controlled.
+//! (seen even when TableX is behind other apps or minimised), the offer to
+//! install the "TableX" microphone, and the badge that tells the person at
+//! this machine it is being controlled.
 
 use std::time::Instant;
 
@@ -17,6 +18,8 @@ const REQUEST: egui::Vec2 = egui::Vec2::new(460.0, 360.0);
 const REQUEST_TITLE: &str = "TableX — Pedido de acesso";
 const BADGE_TITLE: &str = "TableX — Sessão ativa";
 const TOAST_TITLE: &str = "TableX — Aviso";
+const MIC_OFFER: egui::Vec2 = egui::Vec2::new(460.0, 250.0);
+const MIC_OFFER_TITLE: &str = "TableX — Microfone";
 pub const BADGE: egui::Vec2 = egui::Vec2::new(440.0, 52.0);
 
 fn builder(title: &str, pos: egui::Pos2, size: egui::Vec2) -> ViewportBuilder {
@@ -145,6 +148,61 @@ pub fn request_window(
             });
         },
     );
+    answer
+}
+
+/// "Install the TableX microphone?" while a Windows PC controls this Mac:
+/// `Some(true)` for [Instalar], `Some(false)` for [Agora não].
+pub fn mic_offer_window(ctx: &egui::Context, gfx: &Gfx) -> Option<bool> {
+    let pos = ((screen(ctx) - MIC_OFFER) / 2.0).to_pos2();
+    let mut answer = None;
+    ctx.show_viewport_immediate(
+        ViewportId::from_hash_of("tablex-mic-offer"),
+        builder(MIC_OFFER_TITLE, pos, MIC_OFFER),
+        |ui, _| {
+            let rect = ui.max_rect();
+            card(ui, rect);
+            widgets::drag_area(ui, Rect::from_min_size(rect.min, vec2(rect.width(), 48.0)));
+            let mut col = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(vec2(30.0, 26.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            let ui = &mut col;
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(
+                RichText::new(ph::MICROPHONE)
+                    .font(theme::icon(40.0))
+                    .color(theme::ACCENT_SOFT),
+            );
+            ui.label(RichText::new("Microfone TableX").font(theme::semibold(21.0)));
+            ui.label(
+                RichText::new(
+                    "Instalar o microfone TableX para usar o microfone de quem controla?",
+                )
+                .font(theme::regular(14.5))
+                .color(theme::MUTED),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let w = 150.0 * 2.0 + 12.0;
+                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                let (later, _) = ui.allocate_exact_size(vec2(150.0, 42.0), egui::Sense::hover());
+                let mut l = ui.new_child(egui::UiBuilder::new().max_rect(later));
+                if widgets::secondary_button(&mut l, "Agora não").clicked() {
+                    answer = Some(false);
+                }
+                ui.add_space(12.0);
+                if widgets::primary_button(ui, gfx, ph::DOWNLOAD_SIMPLE, "Instalar", 150.0, 42.0)
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+            });
+        },
+    );
+    tablex_render::raise_window(MIC_OFFER_TITLE, false);
+    ctx.request_repaint_after(std::time::Duration::from_millis(500));
     answer
 }
 

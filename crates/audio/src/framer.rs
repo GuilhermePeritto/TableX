@@ -1,6 +1,6 @@
 //! Sample-rate conversion and 5 ms framing for the wire.
 
-use tablex_proto::audio::{AudioPacket, FRAME, RATE};
+use tablex_proto::audio::{AudioPacket, FRAME, Kind, RATE};
 
 /// Linear-interpolation resampler for interleaved audio. Good enough for
 /// 44.1 ⇄ 48 kHz monitoring audio, and cheap; keeps state across calls so
@@ -71,6 +71,7 @@ impl Resampler {
 
 /// Turns captured chunks (any rate/size) into 5 ms 48 kHz i16 packets.
 pub struct Framer {
+    kind: Kind,
     channels: u8,
     resampler: Option<Resampler>,
     pending: Vec<f32>,
@@ -79,8 +80,15 @@ pub struct Framer {
 }
 
 impl Framer {
+    /// System sound packets.
     pub fn new() -> Self {
+        Self::with_kind(Kind::System)
+    }
+
+    /// Packets of the given kind (microphone: feed it mono chunks).
+    pub fn with_kind(kind: Kind) -> Self {
         Self {
+            kind,
             channels: 0,
             resampler: None,
             pending: Vec::new(),
@@ -132,6 +140,7 @@ impl Framer {
                 seq: self.seq,
                 capture_us,
                 channels: out_ch as u8,
+                kind: self.kind,
                 samples,
             });
             self.seq = self.seq.wrapping_add(1);
@@ -192,5 +201,16 @@ mod tests {
         f.push(6, 48_000, &vec![0.1; FRAME * 6], 0, |p| packets.push(p));
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].channels, 2);
+    }
+
+    #[test]
+    fn mic_framer_makes_mono_mic_packets() {
+        let mut f = Framer::with_kind(Kind::Mic);
+        let mut packets = Vec::new();
+        f.push(1, 48_000, &vec![0.1; FRAME], 0, |p| packets.push(p));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].channels, 1);
+        assert_eq!(packets[0].kind, Kind::Mic);
+        assert_eq!(packets[0].samples.len(), FRAME);
     }
 }

@@ -1,6 +1,6 @@
 //! Audio: system output of the controlled peer → speakers of the controller.
-//! The controller's microphone reaches the Mac's apps through the "TableX"
-//! audio driver ([`driver`]).
+//! The controller's microphone ([`MicCapture`]) reaches the Mac's apps
+//! through the "TableX" audio driver ([`driver`]).
 //!
 //! Capture: ScreenCaptureKit on macOS (needs only the Screen Recording
 //! permission), WASAPI loopback on Windows (through cpal). Playback: cpal on
@@ -8,6 +8,7 @@
 
 pub mod driver;
 mod framer;
+mod mic;
 pub mod mute;
 mod play;
 mod synthetic;
@@ -18,7 +19,8 @@ mod loopback;
 mod macos;
 
 pub use framer::{Framer, Resampler};
-pub use play::Player;
+pub use mic::MicCapture;
+pub use play::{MIC_MAX_MS, MIC_TARGET_MS, Player};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {

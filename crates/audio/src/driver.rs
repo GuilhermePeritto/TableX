@@ -57,8 +57,9 @@ fn bundle_version(plist: &str) -> Option<u32> {
     value.split_once("</string>")?.0.trim().parse().ok()
 }
 
-/// Copies `bundled` (the `.driver` in the app) into the HAL plug-in folder and
-/// restarts `coreaudiod`, all in one administrator shell so the password is
+/// Copies `bundled` (the `.driver` in the app) into the HAL plug-in folder,
+/// strips the quarantine flag (an app from a downloaded zip carries it, and
+/// it would keep the HAL from loading the driver), and restarts `coreaudiod`, all in one administrator shell so the password is
 /// asked once. Then waits up to 5 s for the "TableX" device to appear.
 pub fn install(bundled: &Path) -> Result<(), AudioError> {
     if !cfg!(target_os = "macos") {
@@ -98,7 +99,7 @@ fn applescript(bundled: &Path) -> Result<String, AudioError> {
     let (src, dst) = (shell_quote(bundled), shell_quote(INSTALLED_PATH));
     let shell = format!(
         "mkdir -p /Library/Audio/Plug-Ins/HAL && rm -rf {dst} && cp -R {src} {dst} && \
-         chown -R root:wheel {dst} && \
+         (xattr -dr com.apple.quarantine {dst} || true) && chown -R root:wheel {dst} && \
          (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)"
     );
     Ok(format!(
@@ -304,9 +305,9 @@ mod tests {
             script.contains(r#"cp -R '/Applications/Meu \"TableX\" d'\\''ouro.app/TableXAudio.driver' '/Library/Audio/Plug-Ins/HAL/TableXAudio.driver'"#),
             "{script}"
         );
-        assert!(
-            script.contains("chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/TableXAudio.driver'")
-        );
+        assert!(script.contains(
+            "(xattr -dr com.apple.quarantine '/Library/Audio/Plug-Ins/HAL/TableXAudio.driver' || true) && chown -R root:wheel '/Library/Audio/Plug-Ins/HAL/TableXAudio.driver'"
+        ));
         assert!(script.contains(
             "launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod"
         ));

@@ -1,6 +1,7 @@
-//! Playback of the remote's audio on the default output device, behind a
-//! small jitter buffer: ~20 ms of headroom, never more than ~60 ms (the
-//! oldest audio is dropped instead of letting the delay grow).
+//! Playback of the remote's audio on an output device, behind a small jitter
+//! buffer: for the system sound ~20 ms of headroom, never more than ~60 ms;
+//! for the microphone 15 ms and 40 ms (the oldest audio is dropped instead of
+//! letting the delay grow).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,9 @@ use crate::{AudioError, Resampler};
 
 const TARGET_MS: usize = 20;
 const MAX_MS: usize = 60;
+/// Jitter buffer of the microphone played into the "TableX" device.
+pub const MIC_TARGET_MS: usize = 15;
+pub const MIC_MAX_MS: usize = 40;
 
 struct Buffer {
     samples: VecDeque<f32>,
@@ -27,13 +31,13 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn new(rate: u32, channels: usize) -> Self {
+    fn new(rate: u32, channels: usize, target_ms: usize, max_ms: usize) -> Self {
         let per_ms = rate as usize * channels / 1000;
         Self {
-            samples: VecDeque::with_capacity(per_ms * MAX_MS * 2),
+            samples: VecDeque::with_capacity(per_ms * max_ms * 2),
             priming: true,
-            target: per_ms * TARGET_MS,
-            max: per_ms * MAX_MS,
+            target: per_ms * target_ms,
+            max: per_ms * max_ms.max(target_ms),
             underruns: 0,
         }
     }
@@ -81,18 +85,25 @@ pub struct Player {
 impl Player {
     /// Opens the default output device.
     pub fn start() -> Result<Self, AudioError> {
-        Self::open(None)
+        Self::start_with(None, TARGET_MS, MAX_MS)
     }
 
     /// Opens the output device called `device_name` (e.g. "TableX", the
     /// microphone driver's output).
     pub fn start_on(device_name: &str) -> Result<Self, AudioError> {
-        Self::open(Some(device_name.to_string()))
+        Self::start_with(Some(device_name), TARGET_MS, MAX_MS)
     }
 
+    /// Opens `device` (the default output when `None`) with a jitter buffer
+    /// of `target_ms`, never holding more than `max_ms`.
     /// The cpal stream lives on its own thread (it is not `Send` on every
     /// platform).
-    fn open(device_name: Option<String>) -> Result<Self, AudioError> {
+    pub fn start_with(
+        device: Option<&str>,
+        target_ms: usize,
+        max_ms: usize,
+    ) -> Result<Self, AudioError> {
+        let device_name = device.map(str::to_string);
         let (tx, rx) = std::sync::mpsc::channel::<
             Result<(u32, usize, String, Arc<Mutex<Buffer>>), AudioError>,
         >();
@@ -123,7 +134,8 @@ impl Player {
                     let config: cpal::StreamConfig = supported.into();
                     let rate = config.sample_rate.0;
                     let channels = config.channels as usize;
-                    let buffer = Arc::new(Mutex::new(Buffer::new(rate, channels)));
+                    let buffer =
+                        Arc::new(Mutex::new(Buffer::new(rate, channels, target_ms, max_ms)));
                     let b = buffer.clone();
                     let stream = device
                         .build_output_stream(
@@ -171,6 +183,21 @@ impl Player {
             thread: Some(thread),
             scratch: Mutex::new((Vec::new(), Vec::new())),
         })
+    }
+
+    /// A player without a device: packets only fill its buffer (tests).
+    #[cfg(test)]
+    fn buffered(rate: u32, channels: usize, target_ms: usize, max_ms: usize) -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(Buffer::new(rate, channels, target_ms, max_ms))),
+            rate,
+            channels,
+            device: String::new(),
+            resampler: Mutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            scratch: Mutex::new((Vec::new(), Vec::new())),
+        }
     }
 
     /// Name of the output device it plays on.
@@ -238,11 +265,12 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tablex_proto::audio::FRAME;
 
     #[test]
     fn jitter_buffer_primes_drops_and_underruns() {
         // 1 kHz mono: 1 sample per ms.
-        let mut b = Buffer::new(1000, 1);
+        let mut b = Buffer::new(1000, 1, TARGET_MS, MAX_MS);
         let mut out = [9.0f32; 5];
         b.push(&[1.0; 10]);
         b.fill(&mut out);
@@ -263,6 +291,25 @@ mod tests {
     }
 
     #[test]
+    fn mic_buffer_targets_15ms() {
+        let p = Player::buffered(48_000, 2, MIC_TARGET_MS, MIC_MAX_MS);
+        for seq in 0..10 {
+            p.push(&AudioPacket {
+                seq,
+                capture_us: 0,
+                channels: 1,
+                kind: tablex_proto::audio::Kind::Mic,
+                samples: vec![1000; FRAME],
+            });
+        }
+        // 10 packets = 50 ms: the 9th goes over the 40 ms cap and the
+        // buffer drops back to the 15 ms target; the 10th adds 5 ms.
+        let (level, _) = p.level();
+        assert!(level <= 40.0, "{level} ms");
+        assert!((level - 20.0).abs() < 1.0, "{level} ms");
+    }
+
+    #[test]
     #[ignore = "opens the real output device"]
     fn opens_default_output() {
         let p = Player::start().expect("output");
@@ -270,6 +317,7 @@ mod tests {
             seq: 0,
             capture_us: 0,
             channels: 2,
+            kind: tablex_proto::audio::Kind::System,
             samples: vec![0; 480],
         });
         assert!(p.level().0 > 0.0);

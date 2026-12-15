@@ -94,6 +94,7 @@ pub fn probes() -> Vec<Box<dyn Probe>> {
         Box::new(Keyboard),
         Box::new(SystemSound),
         Box::new(Playback),
+        Box::new(LocalMicrophone),
         Box::new(Microphone),
     ]
 }
@@ -359,6 +360,7 @@ fn play_mono(player: &tablex_audio::Player, signal: &[f32]) {
             seq: seq as u16,
             capture_us: 0,
             channels: 2,
+            kind: tablex_proto::audio::Kind::System,
             samples,
         });
         // Stay just ahead of playback (the jitter buffer holds ~20-60 ms).
@@ -526,6 +528,75 @@ impl Probe for Playback {
 }
 
 // --------------------------------------------------------------- microphone
+
+/// Recording time of this computer's own microphone.
+const LOCAL_MIC_SECS: u64 = 3;
+/// Below this peak over the recording, only silence was heard.
+const LOCAL_MIC_QUIET: f32 = 0.01;
+
+/// `chunks`: what the device delivered; `peak`: the loudest sample.
+fn local_mic_verdict(chunks: u64, peak: f32) -> (Status, &'static str) {
+    if chunks == 0 {
+        (Status::Falhou, "o microfone não entregou áudio")
+    } else if peak < LOCAL_MIC_QUIET {
+        (
+            Status::Aviso,
+            "só silêncio (microfone mudo ou ninguém falou)",
+        )
+    } else {
+        (Status::Ok, "")
+    }
+}
+
+/// This computer's default microphone (sent to a controlled Mac): records
+/// 3 s while the person speaks, then reports the device and the peak.
+struct LocalMicrophone;
+
+impl Probe for LocalMicrophone {
+    fn name(&self) -> &'static str {
+        "Microfone deste computador"
+    }
+
+    fn run(&mut self, ui: &dyn Prompt) -> Check {
+        let check = |status, detail: String| Check {
+            name: self.name(),
+            status,
+            detail,
+        };
+        let stats = Arc::new(Mutex::new((0u64, 0.0f32)));
+        let sink = stats.clone();
+        ui.say("Fale algo…");
+        let capture = tablex_audio::MicCapture::start(Box::new(move |chunk| {
+            let mut s = sink.lock().unwrap();
+            s.0 += 1;
+            s.1 = s.1.max(peak(&chunk.samples));
+        }));
+        let mut capture = match capture {
+            Ok(c) => c,
+            Err(tablex_audio::AudioError::NoDevice) => {
+                return check(Status::Aviso, "nenhum microfone encontrado".into());
+            }
+            Err(e) => {
+                let hint = if cfg!(target_os = "windows") {
+                    " (Configurações › Privacidade › Microfone)"
+                } else {
+                    ""
+                };
+                return check(Status::Falhou, format!("o microfone não abriu: {e}{hint}"));
+            }
+        };
+        std::thread::sleep(std::time::Duration::from_secs(LOCAL_MIC_SECS));
+        capture.stop();
+        let (chunks, heard) = *stats.lock().unwrap();
+        let (status, cause) = local_mic_verdict(chunks, heard);
+        let mut parts = vec![capture.device_name().to_string()];
+        if !cause.is_empty() {
+            parts.push(cause.into());
+        }
+        parts.push(format!("pico {heard:.3}"));
+        check(status, parts.join("; "))
+    }
+}
 
 const MIC_NAME: &str = "Microfone TableX";
 const DRIVER_MISSING: &str = "Driver não instalado";
@@ -1363,6 +1434,15 @@ mod tests {
         assert_eq!(mic_verdict(0.0, 0.05, Some(25.0)).0, Status::Falhou);
         assert_eq!(mic_verdict(0.0, 0.4, None).0, Status::Falhou);
         assert_eq!(mic_verdict(0.0, 0.4, Some(55.0)).0, Status::Aviso);
+    }
+
+    #[test]
+    fn local_microphone_verdicts() {
+        assert_eq!(local_mic_verdict(300, 0.2).0, Status::Ok);
+        // Nothing at all from the device.
+        assert_eq!(local_mic_verdict(0, 0.0).0, Status::Falhou);
+        // Only silence: muted, or nobody spoke.
+        assert_eq!(local_mic_verdict(300, 0.001).0, Status::Aviso);
     }
 
     #[test]

@@ -118,6 +118,8 @@ const MAX_SEND_BACKLOG: usize = 128 * 1024;
 pub struct Sharing {
     stop: Arc<AtomicBool>,
     audio: Option<Box<dyn tablex_audio::SystemAudioCapture>>,
+    /// Reads the controller's datagrams (its microphone).
+    receive: Option<tokio::task::JoinHandle<()>>,
     capturers: Vec<Box<dyn ScreenCapturer>>,
     threads: Vec<JoinHandle<()>>,
     keyframe: HashMap<u32, Arc<AtomicBool>>,
@@ -136,6 +138,7 @@ impl Sharing {
         let stop = Arc::new(AtomicBool::new(false));
         let mut sharing = Sharing {
             audio: None,
+            receive: None,
             stop: stop.clone(),
             capturers: vec![],
             threads: vec![],
@@ -190,6 +193,7 @@ impl Sharing {
             sharing.capturers.push(capturer);
             sharing.threads.push(thread);
         }
+        sharing.receive = mic_input(out.clone(), &control, summary.clone());
         sharing.audio = start_audio(
             out.clone(),
             share_audio,
@@ -242,6 +246,9 @@ impl Drop for Sharing {
     fn drop(&mut self) {
         // Encode loops poll `stop`, even if a capturer keeps its sender alive.
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(r) = self.receive.take() {
+            r.abort();
+        }
         if let Some(mut a) = self.audio.take() {
             a.stop();
         }
@@ -365,7 +372,9 @@ fn audio_receiver(
             let mut last_seq: Option<u16> = None;
             let mut gaps = 0u64;
             while let Ok(d) = rx.recv() {
-                let Some(packet) = tablex_proto::audio::AudioPacket::decode(&d) else {
+                let Some(packet) = tablex_proto::audio::AudioPacket::decode(&d)
+                    .filter(|p| p.kind == tablex_proto::audio::Kind::System)
+                else {
                     continue;
                 };
                 received += 1;
@@ -405,6 +414,214 @@ fn audio_receiver(
         })
         .ok()?;
     Some(tx)
+}
+
+// ------------------------------------------------------------- microphone
+
+/// Output devices the controller's microphone is played into, in order: the
+/// TableX driver, or BlackHole meanwhile (plan B). Meeting apps on the Mac
+/// pick the matching input as their microphone.
+const MIC_OUTPUTS: [&str; 2] = [tablex_audio::driver::DEVICE_NAME, "BlackHole 2ch"];
+/// A missing microphone device is looked for again this often (the driver
+/// may be installed during the session).
+const MIC_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The sharer's receive loop (same pattern as [`Viewing::start`]'s): the
+/// controller's microphone packets go to [`mic_receiver`]. `None` off a
+/// tokio runtime (nothing to receive then).
+fn mic_input(
+    input: DatagramHandle,
+    control: &Arc<dyn Fn(Control) + Send + Sync>,
+    summary: Option<Arc<SessionSummary>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let mic = mic_receiver(control.clone(), summary)?;
+    Some(runtime.spawn(async move {
+        while let Ok(d) = input.recv().await {
+            if d.first() == Some(&tablex_proto::audio::MIC_TAG) {
+                let _ = mic.send(d);
+            }
+        }
+    }))
+}
+
+/// Plays the controller's microphone into the first of [`MIC_OUTPUTS`] there
+/// is, on its own thread (ends when the receive loop drops its sender). If
+/// none is there the controller is told once, and they are looked for again
+/// every [`MIC_RETRY`].
+fn mic_receiver(
+    control: Arc<dyn Fn(Control) + Send + Sync>,
+    summary: Option<Arc<SessionSummary>>,
+) -> Option<mpsc::Sender<bytes::Bytes>> {
+    let (tx, rx) = mpsc::channel::<bytes::Bytes>();
+    std::thread::Builder::new()
+        .name("tablex-mic-in".into())
+        .spawn(move || {
+            let mut player: Option<tablex_audio::Player> = None;
+            let mut tried: Option<std::time::Instant> = None;
+            let mut told = false;
+            let (mut received, mut since) = (0u64, std::time::Instant::now());
+            let mut last_seq: Option<u16> = None;
+            let mut gaps = 0u64;
+            while let Ok(d) = rx.recv() {
+                let Some(packet) = tablex_proto::audio::AudioPacket::decode(&d) else {
+                    continue;
+                };
+                received += 1;
+                if let Some(s) = &summary {
+                    s.mic_received.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(prev) = last_seq {
+                    gaps += u64::from(packet.seq.wrapping_sub(prev).saturating_sub(1));
+                }
+                last_seq = Some(packet.seq);
+                if player.is_none() && tried.is_none_or(|t| t.elapsed() >= MIC_RETRY) {
+                    tried = Some(std::time::Instant::now());
+                    // Only the first attempt is logged in detail.
+                    player = open_mic_output(!told);
+                    if player.is_none() && !std::mem::replace(&mut told, true) {
+                        control(Control::Notice {
+                            text: "O microfone não chega ao Mac: o microfone TableX não está disponível lá."
+                                .into(),
+                        });
+                    }
+                }
+                if let Some(p) = &player {
+                    p.push(&packet);
+                }
+                if since.elapsed() >= std::time::Duration::from_secs(10) {
+                    let (level, underruns) = player.as_ref().map_or((0.0, 0), |p| p.level());
+                    let device = player.as_ref().map_or("nenhum".into(), |p| p.device_name());
+                    tracing::info!(
+                        "mic: received {received} packets ({gaps} lost) in 10 s; into {device}; buffer {level:.0} ms; underruns {underruns}"
+                    );
+                    (received, gaps, since) = (0, 0, std::time::Instant::now());
+                }
+            }
+            if received > 0 {
+                tracing::info!("mic: received {received} packets ({gaps} lost) at the end");
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+fn open_mic_output(log: bool) -> Option<tablex_audio::Player> {
+    for name in MIC_OUTPUTS {
+        match tablex_audio::Player::start_with(
+            Some(name),
+            tablex_audio::MIC_TARGET_MS,
+            tablex_audio::MIC_MAX_MS,
+        ) {
+            Ok(p) => {
+                tracing::info!("mic: playing the controller's microphone into {name}");
+                return Some(p);
+            }
+            Err(e) if log => tracing::info!("mic: output {name} unavailable: {e}"),
+            Err(_) => {}
+        }
+    }
+    if log {
+        tracing::warn!(
+            "mic: no microphone output (TableX or BlackHole 2ch) on this Mac; looking again every {} s",
+            MIC_RETRY.as_secs()
+        );
+    }
+    None
+}
+
+/// Whether the controller sends its microphone: only to a Mac (where the
+/// TableX device turns it into a microphone), and not while muted.
+pub fn wants_mic(remote: Option<tablex_proto::Os>, muted: bool) -> bool {
+    remote == Some(tablex_proto::Os::MacOs) && !muted
+}
+
+/// What the person at the controller is told when the microphone does not
+/// open. Nothing when there is no microphone at all (nothing to fix there).
+fn mic_notice(e: &tablex_audio::AudioError, windows: bool) -> Option<String> {
+    match e {
+        tablex_audio::AudioError::NoDevice => None,
+        _ if windows => Some(
+            "O Windows bloqueou o microfone para o TableX (Configurações › Privacidade › Microfone)"
+                .into(),
+        ),
+        e => Some(format!("O microfone deste computador não abriu: {e}")),
+    }
+}
+
+/// Sends this machine's microphone to the shared Mac while `set_mic(true)`.
+/// Runs on its own thread, which owns the capture: it starts and stops it as
+/// told, and stops it when the sender is dropped (the `Viewing` ends).
+fn mic_sender(
+    out: DatagramHandle,
+    on: bool,
+    summary: Option<Arc<SessionSummary>>,
+    on_notice: Arc<dyn Fn(String) + Send + Sync>,
+) -> Option<(mpsc::Sender<bool>, JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel::<bool>();
+    let thread = std::thread::Builder::new()
+        .name("tablex-mic-out".into())
+        .spawn(move || {
+            let sent = Arc::new(AtomicU64::new(0));
+            let mut capture: Option<tablex_audio::MicCapture> = None;
+            let mut told = false;
+            let mut want = on;
+            loop {
+                if want && capture.is_none() {
+                    let mut framer =
+                        tablex_audio::Framer::with_kind(tablex_proto::audio::Kind::Mic);
+                    let (out, sent, summary) = (out.clone(), sent.clone(), summary.clone());
+                    match tablex_audio::MicCapture::start(Box::new(move |chunk| {
+                        framer.push(
+                            chunk.channels,
+                            chunk.rate,
+                            &chunk.samples,
+                            chunk.capture_us,
+                            |packet| {
+                                if out.send(bytes::Bytes::from(packet.encode())).is_ok() {
+                                    sent.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(s) = &summary {
+                                        s.mic_sent.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            },
+                        );
+                    })) {
+                        Ok(c) => {
+                            tracing::info!("mic: sending {}", c.device_name());
+                            capture = Some(c);
+                        }
+                        Err(e) => {
+                            tracing::warn!("mic: capture unavailable: {e}");
+                            if let Some(text) = mic_notice(&e, cfg!(target_os = "windows"))
+                                && !std::mem::replace(&mut told, true)
+                            {
+                                on_notice(text);
+                            }
+                        }
+                    }
+                } else if !want && let Some(mut c) = capture.take() {
+                    c.stop();
+                    tracing::info!("mic: muted");
+                }
+                match rx.recv_timeout(AUDIO_REPORT) {
+                    Ok(w) => want = w,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let n = sent.swap(0, Ordering::Relaxed);
+                        if capture.is_some() {
+                            tracing::info!("mic: sent {n} packets in 10 s");
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if let Some(mut c) = capture.take() {
+                c.stop();
+                tracing::info!("mic: stopped (session over)");
+            }
+        })
+        .ok()?;
+    Some((tx, thread))
 }
 
 /// Drops `value` on a blocking thread so joining media threads never stalls
@@ -594,6 +811,9 @@ pub struct Viewing {
     stop: Arc<AtomicBool>,
     receive: tokio::task::JoinHandle<()>,
     decoders: Vec<JoinHandle<()>>,
+    /// Turns this machine's microphone on/off ([`mic_sender`]).
+    mic: Option<mpsc::Sender<bool>>,
+    mic_thread: Option<JoinHandle<()>>,
 }
 
 enum Received {
@@ -636,7 +856,9 @@ impl KeyframeRequests {
 }
 
 impl Viewing {
-    /// `request_keyframe` sends a control message to the sharer.
+    /// `request_keyframe` sends a control message to the sharer. `mic`: send
+    /// this machine's microphone from the start ([`Viewing::set_mic`]);
+    /// `on_notice` tells the person here why it could not open.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         streams: &[StreamParams],
@@ -648,7 +870,13 @@ impl Viewing {
         on_error: OnError,
         play_audio: Arc<AtomicBool>,
         summary: Option<Arc<SessionSummary>>,
+        mic: bool,
+        on_notice: Arc<dyn Fn(String) + Send + Sync>,
     ) -> anyhow::Result<Self> {
+        let (mic, mic_thread) = match mic_sender(input.clone(), mic, summary.clone(), on_notice) {
+            Some((tx, t)) => (Some(tx), Some(t)),
+            None => (None, None),
+        };
         let audio = audio_receiver(play_audio, summary);
         stats.reset();
         let stop = Arc::new(AtomicBool::new(false));
@@ -818,7 +1046,16 @@ impl Viewing {
             stop,
             receive,
             decoders,
+            mic,
+            mic_thread,
         })
+    }
+
+    /// Starts or stops sending this machine's microphone.
+    pub fn set_mic(&self, on: bool) {
+        if let Some(m) = &self.mic {
+            let _ = m.send(on);
+        }
     }
 }
 
@@ -826,6 +1063,11 @@ impl Drop for Viewing {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.receive.abort();
+        // The microphone thread stops its capture once the sender is gone.
+        self.mic = None;
+        if let Some(t) = self.mic_thread.take() {
+            let _ = t.join();
+        }
         // Decoders poll `stop`, so joining cannot hang on the receive task.
         for t in self.decoders.drain(..) {
             let _ = t.join();
@@ -836,6 +1078,28 @@ impl Drop for Viewing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_goes_only_to_a_mac_and_not_while_muted() {
+        use tablex_proto::Os;
+        assert!(wants_mic(Some(Os::MacOs), false));
+        assert!(!wants_mic(Some(Os::MacOs), true));
+        assert!(!wants_mic(Some(Os::Windows), false));
+        assert!(!wants_mic(None, false));
+    }
+
+    #[test]
+    fn no_mic_notice_without_a_microphone() {
+        use tablex_audio::AudioError;
+        // A PC with no microphone: nothing to fix, nothing said.
+        assert_eq!(mic_notice(&AudioError::NoDevice, true), None);
+        assert_eq!(mic_notice(&AudioError::NoDevice, false), None);
+        // Windows privacy settings blocking it.
+        let blocked = mic_notice(&AudioError::Os("0x80070005".into()), true).unwrap();
+        assert!(blocked.contains("Privacidade › Microfone"), "{blocked}");
+        let other = mic_notice(&AudioError::Os("x".into()), false).unwrap();
+        assert!(other.contains("não abriu: x"), "{other}");
+    }
     use tablex_capture::NativeSurface;
     use tablex_codec::{CodecError, EncodedFrame, Encoder};
 

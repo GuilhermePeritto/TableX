@@ -45,6 +45,12 @@ pub enum Command {
         share: bool,
         play: bool,
     },
+    /// Mute / unmute this machine's microphone while it controls a Mac.
+    SetMic {
+        muted: bool,
+    },
+    /// "Agora não" to `Event::OfferMicDriver`: not asked again this session.
+    DeclineMicDriver,
     /// The app is quitting: end the sessions, tell the other side, then
     /// signal `done`.
     Shutdown(mpsc::Sender<()>),
@@ -91,6 +97,9 @@ pub enum Event {
     Notice(String),
     /// The remote pointer changed shape.
     Cursor(tablex_render::Cursor),
+    /// A Windows PC controls this Mac and the "TableX" microphone driver is
+    /// missing or outdated: offer to install it (at most once per session).
+    OfferMicDriver,
 }
 
 type Repaint = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
@@ -205,6 +214,7 @@ pub fn spawn(
     })
 }
 
+#[derive(Clone)]
 struct Notifier {
     tx: mpsc::Sender<Event>,
     repaint: Repaint,
@@ -377,12 +387,27 @@ struct State {
     muted: bool,
     /// The sound capture of the current sharing session delivers nothing.
     audio_stalled: bool,
+    /// This machine's microphone is muted (it controls a Mac).
+    mic_muted: bool,
+    /// The microphone driver was offered / declined in this session.
+    mic_offered: bool,
+    mic_declined: bool,
 }
 
 /// Mute this Mac's speakers only while a Windows controller is actually
 /// getting its sound: otherwise the meeting would be silent on both sides.
 fn should_mute(remote_os: Option<Os>, audio_flowing: bool, share: bool) -> bool {
     remote_os == Some(Os::Windows) && audio_flowing && share
+}
+
+/// Offer to install the "TableX" microphone driver when it is not installed
+/// (or outdated), at most once per session, and not after "Agora não".
+fn should_offer(
+    state: tablex_audio::driver::DriverState,
+    offered_this_session: bool,
+    declined: bool,
+) -> bool {
+    state != tablex_audio::driver::DriverState::Installed && !offered_this_session && !declined
 }
 
 /// Where the Mac's sound is saved while a Windows PC controls it.
@@ -401,6 +426,8 @@ impl State {
     /// passes here, so the sound comes back here too.
     fn end_summary(&mut self) {
         self.end_mute();
+        self.mic_offered = false;
+        self.mic_declined = false;
         if let Some(s) = self.summary.take() {
             tracing::info!("{}", s.finish());
         }
@@ -430,6 +457,25 @@ impl State {
         match tablex_audio::mute::begin(&file) {
             Ok(()) => self.muted = true,
             Err(e) => tracing::warn!("could not mute this Mac: {e}"),
+        }
+    }
+
+    /// Being controlled by a Windows PC: its microphone can only become this
+    /// Mac's "TableX" microphone with the driver, so offer it if needed.
+    fn offer_mic_driver(&mut self, ctx: &Ctx) {
+        let from_windows = self.session.remote.as_ref().map(|r| r.os) == Some(Os::Windows);
+        if !cfg!(target_os = "macos") || !from_windows {
+            return;
+        }
+        let Some(bundled) = crate::selftest::bundled_driver() else {
+            tracing::info!("mic driver: not bundled (not running from TableX.app)");
+            return;
+        };
+        let state = tablex_audio::driver::driver_state(&bundled);
+        tracing::info!("mic driver: {state:?}");
+        if should_offer(state, self.mic_offered, self.mic_declined) {
+            self.mic_offered = true;
+            ctx.notify.send(Event::OfferMicDriver);
         }
     }
 
@@ -574,6 +620,9 @@ async fn run(
         summary: None,
         muted: false,
         audio_stalled: false,
+        mic_muted: false,
+        mic_offered: false,
+        mic_declined: false,
     };
     let mut ping = tokio::time::interval(Duration::from_millis(500));
 
@@ -877,6 +926,23 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
             st.update_mute();
             vec![]
         }
+        Command::SetMic { muted } => {
+            st.mic_muted = muted;
+            if let Some(v) = &st.viewing {
+                v.set_mic(crate::media::wants_mic(
+                    st.session.remote.as_ref().map(|r| r.os),
+                    muted,
+                ));
+            }
+            vec![]
+        }
+        Command::DeclineMicDriver => {
+            // Only for the session in progress (a late answer is ignored).
+            if st.sharing.is_some() {
+                st.mic_declined = true;
+            }
+            vec![]
+        }
         Command::AudioStalled => {
             st.audio_stalled = true;
             st.update_mute();
@@ -921,6 +987,11 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                     },
                     st.audio_play.clone(),
                     st.summary.clone(),
+                    crate::media::wants_mic(st.session.remote.as_ref().map(|r| r.os), st.mic_muted),
+                    {
+                        let notify = ctx.notify.clone();
+                        Arc::new(move |text| notify.send(Event::Notice(text)))
+                    },
                 ) {
                     Ok(v) => st.viewing = Some(v),
                     Err(e) => {
@@ -1147,6 +1218,7 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                     Ok(Ok(s)) => {
                         st.sharing = Some(s);
                         st.update_mute();
+                        st.offer_mic_driver(ctx);
                         if st.session.policy.allow_control {
                             match Injection::start() {
                                 Ok(i) => st.injection = Some(i),
@@ -1216,5 +1288,23 @@ mod tests {
         // A Mac controller, or no remote known.
         assert!(!should_mute(Some(Os::MacOs), true, true));
         assert!(!should_mute(None, true, true));
+    }
+
+    #[test]
+    fn offers_the_mic_driver_once_per_session() {
+        use tablex_audio::driver::DriverState;
+        let outdated = DriverState::Outdated {
+            installed: 1,
+            bundled: 2,
+        };
+        assert!(should_offer(DriverState::Missing, false, false));
+        assert!(should_offer(outdated, false, false));
+        // Not twice.
+        assert!(!should_offer(DriverState::Missing, true, false));
+        // Not when installed.
+        assert!(!should_offer(DriverState::Installed, false, false));
+        // Not after "Agora não".
+        assert!(!should_offer(DriverState::Missing, false, true));
+        assert!(!should_offer(outdated, true, true));
     }
 }

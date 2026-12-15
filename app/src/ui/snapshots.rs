@@ -124,6 +124,7 @@ fn snapshots() {
         keyboard: true,
         monitors: 2,
         only_one_monitor: false,
+        mic: Some(false),
     };
     let mut remote_cursor = true;
     let mut audio = true;

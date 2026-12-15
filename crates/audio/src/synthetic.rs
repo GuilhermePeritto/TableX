@@ -1,5 +1,6 @@
 //! Test source (TABLEX_SYNTHETIC): a very quiet 440 Hz tone in 10 ms
-//! chunks, to exercise the audio path without any permission.
+//! chunks, to exercise the audio path without any permission. Stereo for the
+//! system sound, mono for the microphone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,10 +9,30 @@ use std::time::Duration;
 
 use crate::{AudioError, PcmChunk, SystemAudioCapture};
 
-#[derive(Default)]
 pub struct Synthetic {
+    channels: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl Default for Synthetic {
+    fn default() -> Self {
+        Self::with_channels(2)
+    }
+}
+
+impl Synthetic {
+    pub fn mono() -> Self {
+        Self::with_channels(1)
+    }
+
+    fn with_channels(channels: u16) -> Self {
+        Self {
+            channels,
+            stop: Arc::default(),
+            thread: None,
+        }
+    }
 }
 
 impl SystemAudioCapture for Synthetic {
@@ -19,6 +40,7 @@ impl SystemAudioCapture for Synthetic {
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
+        let channels = self.channels;
         self.thread = Some(
             std::thread::Builder::new()
                 .name("tablex-audio-synthetic".into())
@@ -32,14 +54,14 @@ impl SystemAudioCapture for Synthetic {
                         let due = (start.elapsed().as_secs_f64() * 48_000.0) as u64;
                         let frames = due.saturating_sub(produced);
                         produced += frames;
-                        let mut samples = Vec::with_capacity(frames as usize * 2);
+                        let mut samples = Vec::with_capacity(frames as usize * channels as usize);
                         for _ in 0..frames {
                             let s = phase.sin() * 0.001;
                             phase = (phase + step) % std::f32::consts::TAU;
-                            samples.extend([s, s]);
+                            samples.extend(std::iter::repeat_n(s, channels as usize));
                         }
                         on_chunk(PcmChunk {
-                            channels: 2,
+                            channels,
                             rate: 48_000,
                             samples,
                             capture_us: 0,

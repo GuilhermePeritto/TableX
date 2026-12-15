@@ -126,35 +126,42 @@ pub(crate) struct SelfTestShared {
     progress: std::sync::Mutex<(usize, usize)>,
     /// Report and where it was saved (or why it was not).
     result: std::sync::Mutex<Option<(crate::selftest::Report, Result<std::path::PathBuf, String>)>>,
-    /// Microphone driver installation from the result window: `Some(None)`
-    /// while it runs, then its outcome.
-    pub(crate) install: std::sync::Mutex<Option<Option<Result<(), String>>>>,
+    /// Microphone driver installation from the result window.
+    pub(crate) install: DriverInstall,
+}
+
+/// A microphone driver installation: `Some(None)` while it runs, then its
+/// outcome.
+pub(crate) type DriverInstall = Arc<std::sync::Mutex<Option<Option<Result<(), String>>>>>;
+
+/// Installs the bundled "TableX" driver on a worker thread (macOS asks for
+/// the password meanwhile), reporting into `slot`.
+fn install_driver(slot: &DriverInstall, ctx: &egui::Context) {
+    let Some(bundled) = crate::selftest::bundled_driver() else {
+        return;
+    };
+    {
+        let mut install = slot.lock().unwrap();
+        if matches!(*install, Some(None)) {
+            return;
+        }
+        *install = Some(None);
+    }
+    let slot = slot.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let outcome = tablex_audio::driver::install(&bundled).map_err(|e| e.to_string());
+        if let Err(e) = &outcome {
+            tracing::warn!("driver install: {e}");
+        }
+        *slot.lock().unwrap() = Some(Some(outcome));
+        ctx.request_repaint();
+    });
 }
 
 impl SelfTestShared {
-    /// Installs the bundled "TableX" driver on a worker thread (macOS asks
-    /// for the password meanwhile).
-    pub(crate) fn install_driver(self: &Arc<Self>, ctx: &egui::Context) {
-        let Some(bundled) = crate::selftest::bundled_driver() else {
-            return;
-        };
-        {
-            let mut install = self.install.lock().unwrap();
-            if matches!(*install, Some(None)) {
-                return;
-            }
-            *install = Some(None);
-        }
-        let shared = self.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let outcome = tablex_audio::driver::install(&bundled).map_err(|e| e.to_string());
-            if let Err(e) = &outcome {
-                tracing::warn!("driver install: {e}");
-            }
-            *shared.install.lock().unwrap() = Some(Some(outcome));
-            ctx.request_repaint();
-        });
+    pub(crate) fn install_driver(&self, ctx: &egui::Context) {
+        install_driver(&self.install, ctx);
     }
 }
 
@@ -236,6 +243,13 @@ pub struct App {
     update_announced: Option<String>,
     /// The self-test window (running or showing its result).
     selftest: Option<Arc<SelfTestShared>>,
+    /// This machine's microphone is muted (sent to a controlled Mac).
+    mic_muted: bool,
+    /// Showing the offer to install the "TableX" microphone (this Mac is
+    /// controlled by a Windows PC).
+    mic_offer: bool,
+    /// Installation started from that offer.
+    mic_install: DriverInstall,
 }
 
 impl App {
@@ -310,6 +324,9 @@ impl App {
             started: Instant::now(),
             update_announced: None,
             selftest: None,
+            mic_muted: false,
+            mic_offer: false,
+            mic_install: DriverInstall::default(),
             focus_logged: None,
             toast: None,
             kvm_local: false,
@@ -548,6 +565,44 @@ impl App {
         });
     }
 
+    /// Mutes / unmutes the microphone sent to a controlled Mac.
+    pub(crate) fn toggle_mic(&mut self) {
+        self.mic_muted = !self.mic_muted;
+        self.send(Command::SetMic {
+            muted: self.mic_muted,
+        });
+    }
+
+    /// The "TableX" microphone offer while a Windows PC controls this Mac,
+    /// then how its installation went. "Agora não" holds for the session.
+    fn mic_driver_offer(&mut self, ctx: &egui::Context) {
+        if self.mic_offer {
+            match floating::mic_offer_window(ctx, &self.gfx) {
+                Some(true) => {
+                    self.mic_offer = false;
+                    install_driver(&self.mic_install, ctx);
+                }
+                Some(false) => {
+                    self.mic_offer = false;
+                    self.send(Command::DeclineMicDriver);
+                }
+                None => {}
+            }
+        }
+        let done = {
+            let mut slot = self.mic_install.lock().unwrap();
+            match &*slot {
+                Some(Some(_)) => slot.take().flatten(),
+                _ => None,
+            }
+        };
+        match done {
+            Some(Ok(())) => self.toast("Microfone TableX instalado.".into()),
+            Some(Err(e)) => self.toast(format!("O microfone TableX não foi instalado: {e}")),
+            None => {}
+        }
+    }
+
     fn error(&mut self, msg: impl Into<String>) {
         self.status = Some((true, msg.into()));
     }
@@ -726,6 +781,7 @@ impl App {
                     self.close_viewers();
                     self.mode = Mode::Idle;
                     self.sharing = None;
+                    self.mic_offer = false;
                     if active && !std::mem::take(&mut self.ending_locally) {
                         self.toast(format!("{name} se desconectou. A sessão foi encerrada."));
                     }
@@ -782,6 +838,7 @@ impl App {
                     self.ending_locally = false;
                 }
                 Event::StoppedSharing => {
+                    self.mic_offer = false;
                     let was = self.sharing.take();
                     if let Some(info) = was {
                         if !std::mem::take(&mut self.ending_locally) {
@@ -838,6 +895,9 @@ impl App {
                         v.window.set_cursor(Some(&c));
                     }
                     self.cursor_shape = Some(c);
+                }
+                Event::OfferMicDriver => {
+                    self.mic_offer = self.sharing.is_some();
                 }
                 Event::Notice(msg) => {
                     self.notice = Some(msg.clone());
@@ -1196,6 +1256,7 @@ impl eframe::App for App {
                 self.end_sharing();
             }
         }
+        self.mic_driver_offer(&ctx);
         if let Some((text, since)) = &self.toast {
             if since.elapsed() < Duration::from_secs(6) && self.settings.notify_session_end {
                 if floating::toast(&ctx, text) {

@@ -16,7 +16,7 @@ use crate::media::Snapshot;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
-pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(738.0, 52.0);
+pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(786.0, 52.0);
 pub const AUDIO: egui::Vec2 = egui::Vec2::new(210.0, 50.0);
 pub const ZOOM: egui::Vec2 = egui::Vec2::new(250.0, 50.0);
 
@@ -106,6 +106,8 @@ pub struct ToolbarState {
     pub monitors: usize,
     /// A "use only this monitor" choice is remembered for this setup.
     pub only_one_monitor: bool,
+    /// This computer's microphone goes to the remote (a Mac): `Some(muted)`.
+    pub mic: Option<bool>,
 }
 
 #[derive(Default)]
@@ -115,6 +117,8 @@ pub struct ToolbarActions {
     pub toggle_pin: bool,
     /// "Usar só este monitor" / "Usar todos os monitores" was clicked.
     pub toggle_monitor: bool,
+    /// The microphone button was clicked.
+    pub toggle_mic: bool,
     /// The grip is being dragged this frame.
     pub dragging: bool,
     pub drag_started: bool,
@@ -184,6 +188,23 @@ pub fn toolbar_ui(
     } else {
         "Teclado neste computador (clique na tela remota para digitar nela)".to_string()
     });
+    if let Some(muted) = s.mic {
+        let icon = if muted {
+            ph::MICROPHONE_SLASH
+        } else {
+            ph::MICROPHONE
+        };
+        if widgets::icon_button(ui, icon, 34.0, !muted)
+            .on_hover_text(if muted {
+                "Microfone desligado (clique para enviá-lo ao Mac como microfone TableX)"
+            } else {
+                "Microfone enviado ao Mac como microfone TableX (clique para silenciar)"
+            })
+            .clicked()
+        {
+            out.toggle_mic = true;
+        }
+    }
     separator(ui);
     let full_icon = if s.fullscreen {
         ph::CORNERS_IN
@@ -460,6 +481,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .settings
             .monitor_choice
             .contains_key(&app.local_fingerprint),
+        mic: app
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.0.os == tablex_proto::Os::MacOs)
+            .then_some(app.mic_muted),
     };
 
     let mut actions = ToolbarActions::default();
@@ -477,6 +503,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     } else if app.toolbar_drag.is_some() && !actions.dragging {
         app.toolbar_drag = None;
         app.settings.save();
+    }
+    if actions.toggle_mic {
+        app.toggle_mic();
     }
     if actions.toggle_pin {
         app.settings.toolbar_pinned = !app.settings.toolbar_pinned;
