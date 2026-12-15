@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "tablex"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "cpal",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-capture"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -4034,7 +4034,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-clipboard"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "objc2 0.6.5",
@@ -4046,7 +4046,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-codec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -4061,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-input"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "mdns-sd",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "postcard",
  "serde",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "tablex-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tablex-proto",
 ]
@@ -5434,7 +5434,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "yasna"
