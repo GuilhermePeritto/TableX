@@ -34,6 +34,17 @@ else
 fi
 cp app/assets/icon/TableX.icns "$APP/Contents/Resources/TableX.icns"
 
+# Microphone driver (AudioServerPlugIn "TableX"), always Apple Silicon +
+# Intel. The app installs it into /Library/Audio/Plug-Ins/HAL when asked.
+# (The CI compiles it with the same command: keep them in step.)
+DRIVER="$APP/Contents/Resources/TableXAudio.driver"
+mkdir -p "$DRIVER/Contents/MacOS"
+cp mac-driver/Info.plist "$DRIVER/Contents/Info.plist"
+clang -Wall -Wextra -Werror -O2 -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
+    -framework CoreAudio -framework CoreFoundation \
+    -o "$DRIVER/Contents/MacOS/TableXAudio" mac-driver/TableXAudio.c
+codesign --force --sign - "$DRIVER"
+
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

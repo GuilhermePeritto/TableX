@@ -987,8 +987,43 @@ pub fn selftest_window(app: &mut App, ctx: &egui::Context) {
                         .color(theme::RED_HOVER),
                 ),
             };
+            let offer_install = crate::selftest::bundled_driver().is_some()
+                && report
+                    .checks
+                    .iter()
+                    .any(crate::selftest::offers_driver_install);
+            let install = shared.install.lock().unwrap().clone();
+            match &install {
+                Some(None) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Instalando o microfone TableX… (digite a senha do Mac)");
+                    });
+                }
+                Some(Some(Ok(()))) => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Microfone TableX instalado. Teste de novo para conferir.",
+                        )
+                        .color(theme::ACCENT_SOFT),
+                    );
+                }
+                Some(Some(Err(e))) => {
+                    ui.label(
+                        egui::RichText::new(format!("Não foi possível instalar: {e}"))
+                            .color(theme::RED_HOVER),
+                    );
+                }
+                None => {}
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
+                if offer_install
+                    && !matches!(install, Some(None) | Some(Some(Ok(()))))
+                    && widgets::secondary_button(ui, "Instalar").clicked()
+                {
+                    shared.install_driver(ui.ctx());
+                }
                 if widgets::secondary_button(ui, "Copiar").clicked() {
                     ui.ctx().copy_text(report.to_text());
                 }

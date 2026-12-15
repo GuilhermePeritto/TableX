@@ -1,11 +1,12 @@
 //! Audio: system output of the controlled peer → speakers of the controller.
-//! (The controller's microphone on the remote needs a virtual audio device;
-//! not done yet.)
+//! The controller's microphone reaches the Mac's apps through the "TableX"
+//! audio driver ([`driver`]).
 //!
 //! Capture: ScreenCaptureKit on macOS (needs only the Screen Recording
 //! permission), WASAPI loopback on Windows (through cpal). Playback: cpal on
 //! both, behind a small jitter buffer. Wire format: [`tablex_proto::audio`].
 
+pub mod driver;
 mod framer;
 pub mod mute;
 mod play;

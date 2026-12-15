@@ -24,6 +24,16 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
       - run: cargo build --release -p tablex
+      - name: Driver de microfone (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          clang -Wall -Wextra -Werror -O2 -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
+              -framework CoreAudio -framework CoreFoundation \
+              -o TableXAudio mac-driver/TableXAudio.c
+          plutil -lint mac-driver/Info.plist
+          clang -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
+              -o test_driver mac-driver/test_driver.c
+          ./test_driver
       - uses: actions/upload-artifact@v4
         with:
           name: tablex-${{ matrix.os }}

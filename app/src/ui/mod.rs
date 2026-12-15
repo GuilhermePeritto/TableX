@@ -126,6 +126,36 @@ pub(crate) struct SelfTestShared {
     progress: std::sync::Mutex<(usize, usize)>,
     /// Report and where it was saved (or why it was not).
     result: std::sync::Mutex<Option<(crate::selftest::Report, Result<std::path::PathBuf, String>)>>,
+    /// Microphone driver installation from the result window: `Some(None)`
+    /// while it runs, then its outcome.
+    pub(crate) install: std::sync::Mutex<Option<Option<Result<(), String>>>>,
+}
+
+impl SelfTestShared {
+    /// Installs the bundled "TableX" driver on a worker thread (macOS asks
+    /// for the password meanwhile).
+    pub(crate) fn install_driver(self: &Arc<Self>, ctx: &egui::Context) {
+        let Some(bundled) = crate::selftest::bundled_driver() else {
+            return;
+        };
+        {
+            let mut install = self.install.lock().unwrap();
+            if matches!(*install, Some(None)) {
+                return;
+            }
+            *install = Some(None);
+        }
+        let shared = self.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = tablex_audio::driver::install(&bundled).map_err(|e| e.to_string());
+            if let Err(e) = &outcome {
+                tracing::warn!("driver install: {e}");
+            }
+            *shared.install.lock().unwrap() = Some(Some(outcome));
+            ctx.request_repaint();
+        });
+    }
 }
 
 struct UiPrompt {

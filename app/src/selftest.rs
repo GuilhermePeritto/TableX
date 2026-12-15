@@ -94,6 +94,7 @@ pub fn probes() -> Vec<Box<dyn Probe>> {
         Box::new(Keyboard),
         Box::new(SystemSound),
         Box::new(Playback),
+        Box::new(Microphone),
     ]
 }
 
@@ -333,15 +334,25 @@ fn sound_verdict(normal: Heard, muted: Option<&Result<Heard, String>>) -> (Statu
 
 /// Plays `secs` of a 440 Hz tone through `player`, paced like a session.
 fn play_tone(player: &tablex_audio::Player, secs: f32) {
+    use tablex_proto::audio::RATE;
+    let n = (secs * RATE as f32) as usize;
+    let tone: Vec<f32> = (0..n)
+        .map(|i| (i as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3)
+        .collect();
+    play_mono(player, &tone);
+}
+
+/// Plays mono samples (full scale = 1, [`RATE`](tablex_proto::audio::RATE))
+/// through `player` on both channels, paced like a session.
+fn play_mono(player: &tablex_audio::Player, signal: &[f32]) {
     use tablex_proto::audio::{AudioPacket, FRAME, RATE};
-    let packets = (secs * RATE as f32 / FRAME as f32) as usize;
     let start = std::time::Instant::now();
-    for seq in 0..packets {
-        let samples = (0..FRAME)
-            .flat_map(|i| {
-                let t = (seq * FRAME + i) as f32 / RATE as f32;
-                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.3 * i16::MAX as f32;
-                [v as i16, v as i16]
+    for (seq, chunk) in signal.chunks_exact(FRAME).enumerate() {
+        let samples = chunk
+            .iter()
+            .flat_map(|s| {
+                let v = (s * i16::MAX as f32) as i16;
+                [v, v]
             })
             .collect();
         player.push(&AudioPacket {
@@ -512,6 +523,204 @@ impl Probe for Playback {
             },
         }
     }
+}
+
+// --------------------------------------------------------------- microphone
+
+const MIC_NAME: &str = "Microfone TableX";
+const DRIVER_MISSING: &str = "Driver não instalado";
+const DRIVER_OUTDATED: &str = "Driver desatualizado";
+/// The input must hear the test signal above this peak…
+const MIC_PEAK: f32 = 0.1;
+/// …and deliver less than this with nothing playing.
+const MIC_SILENCE: f32 = 0.001;
+/// Played → heard, through the app's player and the driver.
+const MIC_LATENCY_MS: f32 = 40.0;
+/// The part of the test signal located in the recording.
+const MIC_WINDOW: usize = 4_800;
+/// Latest delay searched for.
+const MIC_MAX_LAG: usize = 14_400;
+const BLACKHOLE_URL: &str = "https://existential.audio/blackhole/";
+
+/// The driver bundled in the app: `…/Contents/Resources/TableXAudio.driver`
+/// next to `…/Contents/MacOS/<exe>`. `None` outside an app bundle.
+fn driver_in_bundle(exe: &std::path::Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
+    }
+    Some(macos.parent()?.join("Resources/TableXAudio.driver"))
+}
+
+/// The bundled driver, when the app runs from TableX.app and it is there.
+pub fn bundled_driver() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    driver_in_bundle(&exe).filter(|p| p.is_dir())
+}
+
+/// Whether the self-test window should offer to install the driver.
+pub fn offers_driver_install(check: &Check) -> bool {
+    check.name == MIC_NAME
+        && (check.detail.starts_with(DRIVER_MISSING) || check.detail.starts_with(DRIVER_OUTDATED))
+}
+
+/// Deterministic white noise in [-0.4, 0.4]: correlates at one lag only.
+fn test_noise(n: usize) -> Vec<f32> {
+    let mut x: u32 = 0x2545_f491;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x as f32 / u32::MAX as f32 - 0.5) * 0.8
+        })
+        .collect()
+}
+
+/// Delay (in samples, up to `max_lag`) at which `reference` best matches
+/// `recorded`, by normalized cross-correlation. `None` without a clear match.
+fn correlation_lag(reference: &[f32], recorded: &[f32], max_lag: usize) -> Option<usize> {
+    let n = reference.len();
+    if recorded.len() < n {
+        return None;
+    }
+    let ref_energy: f32 = reference.iter().map(|v| v * v).sum();
+    // Energy of the recorded window, slid along with the lag.
+    let mut energy: f32 = recorded[..n].iter().map(|v| v * v).sum();
+    let mut best = (0.0f32, None);
+    for lag in 0..=max_lag.min(recorded.len() - n) {
+        if lag > 0 {
+            energy += recorded[lag + n - 1].powi(2) - recorded[lag - 1].powi(2);
+        }
+        let window = &recorded[lag..lag + n];
+        let dot: f32 = reference.iter().zip(window).map(|(a, b)| a * b).sum();
+        let norm = (ref_energy * energy.max(0.0)).sqrt();
+        if norm > 1e-6 && dot / norm > best.0 {
+            best = (dot / norm, Some(lag));
+        }
+    }
+    // Noise against itself: close to 1; against unrelated audio: near 0.
+    if best.0 > 0.5 { best.1 } else { None }
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |p, s| p.max(s.abs()))
+}
+
+/// `silence`: input peak with nothing playing; `heard`: peak while the test
+/// signal played; `latency_ms`: its measured delay.
+fn mic_verdict(silence: f32, heard: f32, latency_ms: Option<f32>) -> (Status, &'static str) {
+    if silence >= MIC_SILENCE {
+        return (Status::Falhou, "a entrada não está em silêncio sem sessão");
+    }
+    if heard <= MIC_PEAK {
+        return (
+            Status::Falhou,
+            "o som tocado no TableX não voltou pela entrada (o TableX tem permissão de Microfone?)",
+        );
+    }
+    match latency_ms {
+        None => (
+            Status::Falhou,
+            "o sinal de teste não foi reconhecido na entrada",
+        ),
+        Some(ms) if ms >= MIC_LATENCY_MS => (Status::Aviso, "latência acima de 40 ms"),
+        Some(_) => (Status::Ok, ""),
+    }
+}
+
+/// The "TableX" microphone driver (Mac): installed and up to date, silent
+/// without a session, and what the app plays into its output comes out of
+/// its input quickly.
+struct Microphone;
+
+impl Probe for Microphone {
+    fn name(&self) -> &'static str {
+        MIC_NAME
+    }
+
+    fn run(&mut self, ui: &dyn Prompt) -> Check {
+        let check = |status, detail: String| Check {
+            name: MIC_NAME,
+            status,
+            detail,
+        };
+        if !cfg!(target_os = "macos") {
+            return check(Status::Pulado, "só no Mac".into());
+        }
+        let Some(bundled) = bundled_driver() else {
+            return check(
+                Status::Pulado,
+                "driver não embutido (rode pelo TableX.app)".into(),
+            );
+        };
+        use tablex_audio::driver::{self, DriverState};
+        match driver::driver_state(&bundled) {
+            DriverState::Missing => return check(Status::Aviso, DRIVER_MISSING.into()),
+            DriverState::Outdated { installed, bundled } => {
+                return check(
+                    Status::Aviso,
+                    format!("{DRIVER_OUTDATED} (instalado {installed}, novo {bundled})"),
+                );
+            }
+            DriverState::Installed => {}
+        }
+        if !driver::device_present() {
+            return check(
+                Status::Falhou,
+                format!("macOS recusou o driver; use o BlackHole provisoriamente: {BLACKHOLE_URL}"),
+            );
+        }
+        ui.say("Testando o microfone TableX (2 s).");
+        match measure_microphone() {
+            Ok((silence, heard, latency_ms)) => {
+                let (status, cause) = mic_verdict(silence, heard, latency_ms);
+                let mut parts = Vec::new();
+                if !cause.is_empty() {
+                    parts.push(cause.to_string());
+                }
+                parts.push(match latency_ms {
+                    Some(ms) => format!("latência {ms:.0} ms"),
+                    None => "latência não medida".into(),
+                });
+                parts.push(format!("pico {heard:.3}"));
+                parts.push(format!("sem som: pico {silence:.4}"));
+                check(status, parts.join("; "))
+            }
+            Err(e) => check(Status::Falhou, e),
+        }
+    }
+}
+
+/// Records the "TableX" input, first with nothing playing, then while 1 s of
+/// test noise plays into the "TableX" output through the session's player.
+/// Returns (peak in silence, peak while playing, latency in ms).
+fn measure_microphone() -> Result<(f32, f32, Option<f32>), String> {
+    use std::time::Duration;
+    use tablex_audio::driver::{DEVICE_NAME, Recorder};
+    use tablex_proto::audio::RATE;
+    let recorder =
+        Recorder::start(DEVICE_NAME).map_err(|e| format!("a entrada TableX não abriu: {e}"))?;
+    std::thread::sleep(Duration::from_millis(500));
+    let quiet = recorder.samples();
+    if quiet.is_empty() {
+        return Err("a entrada TableX não entregou áudio".into());
+    }
+    let player = tablex_audio::Player::start_on(DEVICE_NAME)
+        .map_err(|e| format!("a saída TableX não abriu: {e}"))?;
+    let signal = test_noise(RATE as usize);
+    // What the input delivered up to now was heard before the first packet.
+    let mark = recorder.len();
+    play_mono(&player, &signal);
+    std::thread::sleep(Duration::from_millis(300));
+    let recorded = recorder.samples();
+    drop(player);
+    let rate = recorder.rate();
+    drop(recorder);
+    let after = recorded.get(mark..).unwrap_or_default();
+    let latency_ms = correlation_lag(&signal[..MIC_WINDOW], after, MIC_MAX_LAG)
+        .map(|lag| lag as f32 * 1000.0 / rate as f32);
+    Ok((peak(&quiet), peak(after), latency_ms))
 }
 
 // -------------------------------------------------------------------- video
@@ -1107,6 +1316,73 @@ mod tests {
             (Status::Falhou, "captura silencia com o Mac mudo")
         );
         assert_eq!(sound_verdict(loud, Some(&Err("x".into()))).0, Status::Aviso);
+    }
+
+    #[test]
+    fn driver_path_inside_the_app_bundle() {
+        assert_eq!(
+            driver_in_bundle(std::path::Path::new(
+                "/Applications/TableX.app/Contents/MacOS/TableX"
+            )),
+            Some(PathBuf::from(
+                "/Applications/TableX.app/Contents/Resources/TableXAudio.driver"
+            ))
+        );
+        assert_eq!(
+            driver_in_bundle(std::path::Path::new("/repo/target/debug/tablex")),
+            None
+        );
+    }
+
+    #[test]
+    fn correlation_finds_the_delay() {
+        let signal = test_noise(48_000);
+        let mut recorded = vec![0.0f32; 1_234];
+        recorded.extend(signal.iter().map(|s| s * 0.5));
+        assert_eq!(
+            correlation_lag(&signal[..MIC_WINDOW], &recorded, MIC_MAX_LAG),
+            Some(1_234)
+        );
+        // Silence or unrelated audio: no match.
+        assert_eq!(
+            correlation_lag(&signal[..MIC_WINDOW], &[0.0; 20_000], MIC_MAX_LAG),
+            None
+        );
+        let other: Vec<f32> = (0..20_000).map(|i| (i as f32 * 0.05).sin()).collect();
+        assert_eq!(
+            correlation_lag(&signal[..MIC_WINDOW], &other, MIC_MAX_LAG),
+            None
+        );
+    }
+
+    #[test]
+    fn microphone_verdicts() {
+        assert_eq!(mic_verdict(0.0, 0.4, Some(25.0)).0, Status::Ok);
+        // Review Focus 4: noise or an echo of a past session with nothing playing.
+        assert_eq!(mic_verdict(0.01, 0.4, Some(25.0)).0, Status::Falhou);
+        assert_eq!(mic_verdict(0.0, 0.05, Some(25.0)).0, Status::Falhou);
+        assert_eq!(mic_verdict(0.0, 0.4, None).0, Status::Falhou);
+        assert_eq!(mic_verdict(0.0, 0.4, Some(55.0)).0, Status::Aviso);
+    }
+
+    #[test]
+    fn install_offered_only_when_missing_or_outdated() {
+        let mic = |status, detail: &str| Check {
+            name: MIC_NAME,
+            status,
+            detail: detail.into(),
+        };
+        assert!(offers_driver_install(&mic(Status::Aviso, DRIVER_MISSING)));
+        assert!(offers_driver_install(&mic(
+            Status::Aviso,
+            "Driver desatualizado (instalado 1, novo 2)"
+        )));
+        assert!(!offers_driver_install(&mic(Status::Ok, "latência 20 ms")));
+        assert!(!offers_driver_install(&Check {
+            name: "Som do sistema",
+            status: Status::Aviso,
+            detail: DRIVER_MISSING.into(),
+        }));
     }
 
     #[test]

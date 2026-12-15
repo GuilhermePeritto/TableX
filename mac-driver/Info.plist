@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>TableXAudio</string>
+    <key>CFBundleIdentifier</key><string>app.tablex.audio</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>TableXAudio</string>
+    <key>CFBundlePackageType</key><string>BNDL</string>
+    <key>CFBundleSignature</key><string>????</string>
+    <!-- Driver version: an integer that only goes up when the driver changes.
+         The app compares it with the installed copy's to offer an update. -->
+    <key>CFBundleShortVersionString</key><string>1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <!-- AudioServerPlugIn factories: factory UUID → function in TableXAudio.c. -->
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>005C52D7-1452-45C7-956B-B13E3D291208</key>
+        <string>TableXAudio_Create</string>
+    </dict>
+    <!-- kAudioServerPlugInTypeUUID → the factory above. -->
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array>
+            <string>005C52D7-1452-45C7-956B-B13E3D291208</string>
+        </array>
+    </dict>
+</dict>
+</plist>

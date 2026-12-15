@@ -79,9 +79,20 @@ pub struct Player {
 }
 
 impl Player {
-    /// Opens the default output device. The cpal stream lives on its own
-    /// thread (it is not `Send` on every platform).
+    /// Opens the default output device.
     pub fn start() -> Result<Self, AudioError> {
+        Self::open(None)
+    }
+
+    /// Opens the output device called `device_name` (e.g. "TableX", the
+    /// microphone driver's output).
+    pub fn start_on(device_name: &str) -> Result<Self, AudioError> {
+        Self::open(Some(device_name.to_string()))
+    }
+
+    /// The cpal stream lives on its own thread (it is not `Send` on every
+    /// platform).
+    fn open(device_name: Option<String>) -> Result<Self, AudioError> {
         let (tx, rx) = std::sync::mpsc::channel::<
             Result<(u32, usize, String, Arc<Mutex<Buffer>>), AudioError>,
         >();
@@ -91,9 +102,15 @@ impl Player {
             .name("tablex-audio-out".into())
             .spawn(move || {
                 let opened = (|| {
-                    let device = cpal::default_host()
-                        .default_output_device()
-                        .ok_or(AudioError::NoDevice)?;
+                    let host = cpal::default_host();
+                    let device = match &device_name {
+                        None => host.default_output_device(),
+                        Some(name) => host
+                            .output_devices()
+                            .map_err(|e| AudioError::Os(e.to_string()))?
+                            .find(|d| d.name().is_ok_and(|n| n == *name)),
+                    }
+                    .ok_or(AudioError::NoDevice)?;
                     let supported = device
                         .default_output_config()
                         .map_err(|e| AudioError::Os(e.to_string()))?;
