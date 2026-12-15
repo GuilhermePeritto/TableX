@@ -303,6 +303,9 @@ extern "C" fn tap_callback(
     if unsafe { CGEventGetIntegerValueField(event, F_USER_DATA) } == MAGIC {
         return event; // injected by us for the other direction
     }
+    if matches!(kind, KEY_DOWN | KEY_UP | FLAGS_CHANGED) {
+        stats::hook_called();
+    }
     let grabbing = st.grab.get();
     let captured = st.grab.mouse();
     if captured != st.mouse_captured {

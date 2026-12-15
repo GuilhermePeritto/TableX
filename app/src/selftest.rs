@@ -4,7 +4,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -78,8 +79,6 @@ impl Report {
 
 /// Where the probes say what they are doing ("Pressione algumas teclas…").
 pub trait Prompt: Sync {
-    // Used by the probes added in later tasks.
-    #[allow(dead_code)]
     fn say(&self, text: &str);
 }
 
@@ -90,7 +89,7 @@ pub trait Probe: Send {
 
 /// Every probe, in the order they run. Later tasks add theirs here.
 pub fn probes() -> Vec<Box<dyn Probe>> {
-    vec![Box::new(Monitors), Box::new(Video)]
+    vec![Box::new(Monitors), Box::new(Video), Box::new(Keyboard)]
 }
 
 pub fn run(prompt: &dyn Prompt, progress: impl Fn(usize, usize)) -> Report {
@@ -183,6 +182,102 @@ fn describe_monitors(list: &[tablex_render::Monitor]) -> (Status, String) {
         })
         .collect();
     (Status::Ok, items.join("; "))
+}
+
+// ----------------------------------------------------------------- keyboard
+
+/// How long the user has to press keys.
+const KEY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `seen`: keys the hook saw; `would_send`: those a session would forward.
+fn key_verdict(seen: u64, would_send: u64) -> Status {
+    if seen == 0 {
+        Status::Falhou
+    } else if would_send < seen {
+        Status::Aviso
+    } else {
+        Status::Ok
+    }
+}
+
+struct Keyboard;
+
+impl Probe for Keyboard {
+    fn name(&self) -> &'static str {
+        "Teclado"
+    }
+
+    fn run(&mut self, ui: &dyn Prompt) -> Check {
+        let name = self.name();
+        let fail = |detail: String| Check {
+            name,
+            status: Status::Falhou,
+            detail,
+        };
+        let mut grabber = match tablex_input::grabber() {
+            Ok(g) => g,
+            Err(tablex_input::InputError::PermissionDenied) => {
+                return fail("sem permissão de Acessibilidade para o TableX".into());
+            }
+            Err(e) => return fail(format!("não foi possível observar o teclado: {e}")),
+        };
+        // Same mode as a session: keys are grabbed and handed to the sink.
+        let grab = tablex_input::GrabSwitch::default();
+        grab.set(true);
+        let seen = Arc::new(AtomicU64::new(0));
+        let counter = seen.clone();
+        let before = tablex_input::stats::snapshot();
+        let started = grabber.start(
+            grab.clone(),
+            Box::new(move |ev| {
+                if matches!(ev, tablex_input::LocalInput::Key { .. }) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        if let Err(e) = started {
+            return match e {
+                tablex_input::InputError::PermissionDenied => {
+                    fail("sem permissão de Acessibilidade para o TableX".into())
+                }
+                e => fail(format!("não foi possível observar o teclado: {e}")),
+            };
+        }
+        ui.say("Pressione algumas teclas (5 s)…");
+        std::thread::sleep(KEY_WINDOW);
+        let after = tablex_input::stats::snapshot();
+        // Restore: stop the hook and leave the switch as found.
+        grab.set(false);
+        grabber.stop();
+        drop(grabber);
+
+        let n = seen.load(Ordering::Relaxed);
+        // As in a session: this window is the target and the switch is on.
+        let fg = tablex_render::foreground_id();
+        let probe = tablex_input::GrabSwitch::default();
+        probe.set_targets(true, vec![fg]);
+        let would = if probe.wants_keys(fg) { n } else { 0 };
+        let passed = after.1.saturating_sub(before.1);
+        let unmapped = after.2.saturating_sub(before.2);
+        let secure = tablex_input::secure_input_app();
+        let mut detail = format!(
+            "hook viu {n} teclas; seriam enviadas {would}; deixadas locais {passed}; sem mapeamento {unmapped}; entrada segura: {}",
+            secure.as_deref().unwrap_or("não")
+        );
+        let status = key_verdict(n, would);
+        if status == Status::Falhou {
+            detail.push_str(if cfg!(target_os = "macos") {
+                ". Provável causa: falta a permissão de Acessibilidade (Ajustes do Sistema → Privacidade e Segurança) ou nenhuma tecla foi pressionada"
+            } else {
+                ". Possíveis causas: o hook do teclado não foi instalado ou este processo estava sem foco; nenhuma tecla pressionada"
+            });
+        }
+        Check {
+            name,
+            status,
+            detail,
+        }
+    }
 }
 
 // -------------------------------------------------------------------- video
@@ -575,6 +670,13 @@ pub fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_probe_verdicts() {
+        assert_eq!(key_verdict(0, 0), Status::Falhou);
+        assert_eq!(key_verdict(5, 3), Status::Aviso);
+        assert_eq!(key_verdict(5, 5), Status::Ok);
+    }
 
     struct Silent;
     impl Prompt for Silent {

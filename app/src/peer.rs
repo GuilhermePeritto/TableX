@@ -864,7 +864,15 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
             }
             vec![]
         }
-        Command::SendControl(msg) => vec![Action::Send(msg)],
+        Command::SendControl(msg) => {
+            if let (Some(sum), Control::Input(tablex_proto::InputEvent::Key { .. })) =
+                (&st.summary, &msg)
+            {
+                sum.keys_sent
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            vec![Action::Send(msg)]
+        }
         Command::MediaError { viewing, msg } => {
             ctx.notify.send(Event::Error(msg));
             if viewing {
@@ -916,6 +924,10 @@ async fn handle_message(msg: Control, st: &mut State, ctx: &Ctx) {
             return;
         }
         Control::Input(ev) => {
+            if let (Some(sum), tablex_proto::InputEvent::Key { .. }) = (&st.summary, &ev) {
+                sum.keys_received
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // Only exists while this machine is shared with control allowed.
             if let Some(inj) = &st.injection {
                 if matches!(ev, tablex_proto::InputEvent::Key { .. })

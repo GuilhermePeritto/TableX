@@ -65,6 +65,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code != HC_ACTION as i32 {
         return next();
     }
+    stats::hook_called();
     let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
     if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
         return next(); // ours (other direction) or another tool's

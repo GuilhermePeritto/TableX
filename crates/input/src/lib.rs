@@ -139,6 +139,17 @@ pub mod stats {
     /// Injected keys whose OS event could not be created/mapped.
     pub static INJECT_FAILED: AtomicU64 = AtomicU64::new(0);
 
+    /// Millis since the epoch of the last key event the hook/tap saw (0: never).
+    pub static LAST_HOOK_CALL: AtomicU64 = AtomicU64::new(0);
+
+    /// Called by the hook/tap on every keyboard event.
+    pub fn hook_called() {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_millis() as u64);
+        LAST_HOOK_CALL.store(ms.max(1), Ordering::Relaxed);
+    }
+
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -152,6 +163,12 @@ pub mod stats {
             INJECT_FAILED.load(Ordering::Relaxed),
         )
     }
+}
+
+/// The keyboard hook (Windows) or event tap (macOS) has seen at least one
+/// key event since the process started. False before any key is pressed.
+pub fn hook_alive() -> bool {
+    stats::LAST_HOOK_CALL.load(Ordering::Relaxed) != 0
 }
 
 /// macOS: the app holding Secure Keyboard Entry (see
