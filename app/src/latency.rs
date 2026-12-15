@@ -21,12 +21,13 @@ pub struct FrameTiming {
     pub encode_us: u64,
     /// Sent → last shard arrived (with the synced clock).
     pub network_us: u64,
-    /// Arrived → taken by the decoder thread: waiting while it was blocked in
-    /// the previous present (the screen's back-pressure, counted as `Tela`).
+    /// Waiting, not working: arrived → taken by the decoder thread, plus
+    /// decoded → taken by the present thread (the screen's back-pressure,
+    /// counted as `Tela`).
     pub queue_us: u64,
-    /// Taken → decoded.
+    /// Taken by the decoder → decoded.
     pub decode_us: u64,
-    /// Decoded → presented.
+    /// Taken by the present thread → presented.
     pub present_us: u64,
     /// The frame never arrived (the other fields are zero).
     pub lost: bool,

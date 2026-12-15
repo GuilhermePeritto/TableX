@@ -5,12 +5,15 @@
 //! Viewing:  datagrams → reassemble → decode → present
 //!
 //! Nothing is queued on the hot path: a captured frame that arrives while the
-//! encoder is busy is skipped, and decoded frames are presented immediately.
+//! encoder is busy is skipped. Decoded frames go to a present thread through a
+//! one-slot [`Mailbox`]: the screen never holds back decoding, and when it is
+//! slow only the newest frame is drawn.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tablex_capture::{GpuFrame, ScreenCapturer};
 use tablex_net::DatagramHandle;
@@ -873,10 +876,57 @@ fn encode_loop(
 
 // ---------------------------------------------------------------- viewing
 
+/// One-slot hand-off where the newest value wins: [`Mailbox::put`] never
+/// waits, and replaces a value nobody took yet.
+struct Mailbox<T> {
+    slot: Mutex<(Option<T>, bool)>, // (value, closed)
+    ready: Condvar,
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new((None, false)),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Mailbox<T> {
+    /// Stores `v`; returns the value it replaced (never taken).
+    fn put(&self, v: T) -> Option<T> {
+        let old = self.slot.lock().unwrap().0.replace(v);
+        self.ready.notify_one();
+        old
+    }
+
+    /// The value, waiting up to `timeout` for one. `None` on timeout or once
+    /// closed.
+    fn take_wait(&self, timeout: Duration) -> Option<T> {
+        let slot = self.slot.lock().unwrap();
+        let (mut slot, _) = self
+            .ready
+            .wait_timeout_while(slot, timeout, |(v, closed)| v.is_none() && !*closed)
+            .unwrap();
+        if slot.1 { None } else { slot.0.take() }
+    }
+
+    /// Wakes the taker; every later take returns `None`.
+    fn close(&self) {
+        self.slot.lock().unwrap().1 = true;
+        self.ready.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.slot.lock().unwrap().1
+    }
+}
+
 pub struct Viewing {
     stop: Arc<AtomicBool>,
     receive: tokio::task::JoinHandle<()>,
-    decoders: Vec<JoinHandle<()>>,
+    /// Decode and present threads, one of each per display.
+    threads: Vec<JoinHandle<()>>,
     /// Turns this machine's microphone on/off ([`mic_sender`]).
     mic: Option<mpsc::Sender<bool>>,
     mic_thread: Option<JoinHandle<()>>,
@@ -896,12 +946,15 @@ enum Received {
     Lost,
 }
 
-/// The frame a decoder will present, with when each step finished.
+/// The frame a decoder hands to its present thread, with when each step
+/// finished.
 struct Newest {
     frame: tablex_codec::DecodedFrame,
     capture_us: u64,
     encode_us: u64,
     arrived_us: u64,
+    /// Taken from the receive channel by the decoder.
+    dequeued_us: u64,
     decoded_us: u64,
     bytes: usize,
 }
@@ -935,6 +988,70 @@ impl KeyframeRequests {
     }
 }
 
+/// Draws the newest frame of `mailbox` (thread `tablex-present-<id>`, which
+/// owns the presenter), so a screen that is slow to give a drawable never
+/// holds back decoding. Exits once the mailbox is closed or `stop` is set.
+#[allow(clippy::too_many_arguments)]
+fn present_thread(
+    display_id: u32,
+    mut presenter: Box<dyn Presenter>,
+    controls: Arc<ViewControls>,
+    mailbox: Arc<Mailbox<Newest>>,
+    clock: Arc<Mutex<ClockSync>>,
+    stats: Arc<Stats>,
+    stop: Arc<AtomicBool>,
+    summary: Option<Arc<SessionSummary>>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("tablex-present-{display_id}"))
+        .spawn(move || {
+            loop {
+                // Timeout so a stop request is seen even with no frames.
+                let Some(n) = mailbox.take_wait(Duration::from_millis(30)) else {
+                    if mailbox.is_closed() || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Zoom or window size changed while the screen is static.
+                    if controls.take_dirty() {
+                        let _ = presenter.redraw();
+                    }
+                    continue;
+                };
+                let taken_us = now_us();
+                controls.take_dirty();
+                if let Err(e) = presenter.present(n.frame) {
+                    tracing::warn!("present: {e}");
+                }
+                let presented_us = now_us();
+                // Latency is only meaningful once the clocks are synced.
+                let local_capture = {
+                    let clock = clock.lock().unwrap();
+                    clock.rtt_us().map(|_| clock.to_local(n.capture_us))
+                };
+                let Some(local_capture) = local_capture else {
+                    continue;
+                };
+                let total = presented_us.saturating_sub(local_capture);
+                stats.record(total, n.bytes);
+                stats.timing(FrameTiming {
+                    encode_us: n.encode_us,
+                    network_us: n
+                        .arrived_us
+                        .saturating_sub(local_capture)
+                        .saturating_sub(n.encode_us),
+                    queue_us: n.dequeued_us.saturating_sub(n.arrived_us)
+                        + taken_us.saturating_sub(n.decoded_us),
+                    decode_us: n.decoded_us.saturating_sub(n.dequeued_us),
+                    present_us: presented_us.saturating_sub(taken_us),
+                    lost: false,
+                });
+                if let Some(s) = &summary {
+                    s.latency(total);
+                }
+            }
+        })
+}
+
 impl Viewing {
     /// `request_keyframe` sends a control message to the sharer. `mic`: send
     /// this machine's microphone from the start ([`Viewing::set_mic`]);
@@ -963,9 +1080,9 @@ impl Viewing {
         let request_keyframe: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(request_keyframe);
         let mut senders = Vec::new();
         let mut requesters = Vec::new();
-        let mut decoders = Vec::new();
+        let mut threads = Vec::new();
 
-        for (params, (mut presenter, controls)) in streams.iter().cloned().zip(viewers) {
+        for (params, (presenter, controls)) in streams.iter().cloned().zip(viewers) {
             let (tx, rx) = mpsc::channel::<Received>();
             senders.push(tx);
             let kf = Arc::new(KeyframeRequests {
@@ -978,10 +1095,21 @@ impl Viewing {
             // listening: ask for one now.
             kf.request();
             requesters.push(kf.clone());
-            let (clock, stats, stop) = (clock.clone(), stats.clone(), stop.clone());
-            let summary = summary.clone();
+            let mailbox = Arc::new(Mailbox::default());
+            let present = present_thread(
+                params.display_id,
+                presenter,
+                controls,
+                mailbox.clone(),
+                clock.clone(),
+                stats.clone(),
+                stop.clone(),
+                summary.clone(),
+            )?;
+            let (stats, stop) = (stats.clone(), stop.clone());
             let on_error = on_error.clone();
-            decoders.push(
+            let closer = mailbox.clone();
+            threads.push(
                 std::thread::Builder::new()
                     .name(format!("tablex-decode-{}", params.display_id))
                     .spawn(move || {
@@ -989,6 +1117,7 @@ impl Viewing {
                             Ok(d) => d,
                             Err(e) => {
                                 tracing::error!("decoder: {e}");
+                                mailbox.close();
                                 return on_error(format!(
                                     "Não foi possível decodificar o vídeo: {e}"
                                 ));
@@ -1003,10 +1132,6 @@ impl Viewing {
                                 Err(mpsc::RecvTimeoutError::Timeout)
                                     if !stop.load(Ordering::Relaxed) =>
                                 {
-                                    // Zoom or window size changed while the screen is static.
-                                    if controls.take_dirty() {
-                                        let _ = presenter.redraw();
-                                    }
                                     if waiting_key {
                                         kf.request();
                                     }
@@ -1052,6 +1177,7 @@ impl Viewing {
                                             capture_us,
                                             encode_us,
                                             arrived_us,
+                                            dequeued_us,
                                             decoded_us: now_us(),
                                             bytes: data.len(),
                                         })
@@ -1067,40 +1193,19 @@ impl Viewing {
                             let Some(n) = newest else {
                                 continue;
                             };
-                            if decoded > 1 {
-                                stats.superseded(decoded - 1);
-                            }
-                            controls.take_dirty();
-                            if let Err(e) = presenter.present(n.frame) {
-                                tracing::warn!("present: {e}");
-                            }
-                            let presented_us = now_us();
-                            // Latency is only meaningful once the clocks are synced.
-                            let local_capture = {
-                                let clock = clock.lock().unwrap();
-                                clock.rtt_us().map(|_| clock.to_local(n.capture_us))
-                            };
-                            if let Some(local_capture) = local_capture {
-                                let total = presented_us.saturating_sub(local_capture);
-                                stats.record(total, n.bytes);
-                                stats.timing(FrameTiming {
-                                    encode_us: n.encode_us,
-                                    network_us: n
-                                        .arrived_us
-                                        .saturating_sub(local_capture)
-                                        .saturating_sub(n.encode_us),
-                                    queue_us: dequeued_us.saturating_sub(n.arrived_us),
-                                    decode_us: n.decoded_us.saturating_sub(dequeued_us),
-                                    present_us: presented_us.saturating_sub(n.decoded_us),
-                                    lost: false,
-                                });
-                                if let Some(s) = &summary {
-                                    s.latency(total);
-                                }
+                            // Decoded but never shown: the older ones of this
+                            // batch, and a frame the screen did not take in time.
+                            let replaced = usize::from(mailbox.put(n).is_some());
+                            if decoded - 1 + replaced > 0 {
+                                stats.superseded(decoded - 1 + replaced);
                             }
                         }
-                    })?,
+                        mailbox.close();
+                    })
+                    // The present thread only ends once its mailbox closes.
+                    .inspect_err(|_| closer.close())?,
             );
+            threads.push(present);
         }
 
         let ids: Vec<u32> = streams.iter().map(|s| s.display_id).collect();
@@ -1165,7 +1270,7 @@ impl Viewing {
         Ok(Self {
             stop,
             receive,
-            decoders,
+            threads,
             mic,
             mic_thread,
         })
@@ -1188,8 +1293,9 @@ impl Drop for Viewing {
         if let Some(t) = self.mic_thread.take() {
             let _ = t.join();
         }
-        // Decoders poll `stop`, so joining cannot hang on the receive task.
-        for t in self.decoders.drain(..) {
+        // Decode and present threads poll `stop`, so joining cannot hang on
+        // the receive task.
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -1198,6 +1304,29 @@ impl Drop for Viewing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_keeps_only_newest() {
+        let m = Mailbox::default();
+        assert_eq!(m.put(1), None);
+        assert_eq!(m.put(2), Some(1));
+        assert_eq!(m.take_wait(Duration::from_millis(10)), Some(2));
+        assert_eq!(m.take_wait(Duration::from_millis(10)), None);
+    }
+
+    #[test]
+    fn mailbox_close_wakes_waiter() {
+        let m = Arc::new(Mailbox::<u32>::default());
+        let waiter = {
+            let m = m.clone();
+            std::thread::spawn(move || m.take_wait(Duration::from_secs(1)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let closed = std::time::Instant::now();
+        m.close();
+        assert_eq!(waiter.join().unwrap(), None);
+        assert!(closed.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn encode_time_in_10us_saturated() {

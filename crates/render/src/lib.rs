@@ -2,7 +2,7 @@
 //! tearing allowed, present as soon as decode completes. Budget ≤ 4 ms.
 //!
 //! A viewer is split in two: the [`ViewerWindow`] lives on the UI/main thread
-//! (window lifetime), the [`Presenter`] is `Send` and runs on the decode thread.
+//! (window lifetime), the [`Presenter`] is `Send` and runs on a present thread.
 //! [`ViewControls`] is shared between both (zoom etc.).
 
 use std::sync::Arc;
