@@ -9,6 +9,7 @@ mod media;
 mod peer;
 mod permissions;
 mod remote;
+mod selftest;
 mod settings;
 mod summary;
 mod ui;
@@ -28,6 +29,9 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("bench") {
         return bench::run(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("selftest") {
+        return selftest::cli();
     }
 
     let name = gethostname::gethostname().to_string_lossy().into_owned();

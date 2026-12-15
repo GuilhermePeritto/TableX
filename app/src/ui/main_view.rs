@@ -646,6 +646,26 @@ fn about(app: &mut App, ui: &mut Ui) {
     if changed {
         app.settings.save();
     }
+    section_title(ui, "Diagnóstico", None);
+    card_frame().show(ui, |ui| {
+        let in_session = !matches!(app.mode, Mode::Idle) || app.sharing.is_some();
+        let ctx = ui.ctx().clone();
+        option_row(
+            ui,
+            ph::STETHOSCOPE,
+            "Testar este computador",
+            if in_session {
+                "Encerre a sessão para testar."
+            } else {
+                "Verifica tela, teclado, som e codificador e gera um relatório."
+            },
+            |ui| {
+                if !in_session && widgets::secondary_button(ui, "Testar").clicked() {
+                    app.start_selftest(&ctx);
+                }
+            },
+        );
+    });
     section_title(ui, "Licenças", None);
     card_frame().show(ui, |ui| {
         info_row(ui, ph::TEXT_AA, "Inter", "SIL Open Font License 1.1");
@@ -923,4 +943,91 @@ fn connect_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
                 }
             });
     }
+}
+
+/// Progress while the self-test runs, then its lines with "Copiar" and
+/// "Abrir pasta".
+pub fn selftest_window(app: &mut App, ctx: &egui::Context) {
+    use crate::selftest::Status;
+    let Some(shared) = app.selftest.clone() else {
+        return;
+    };
+    let result = shared.result.lock().unwrap().clone();
+    let mut close = false;
+    let frame = card_frame()
+        .inner_margin(egui::Margin::same(24))
+        .fill(theme::CARD);
+    egui::Modal::new(egui::Id::unique("tablex-selftest"))
+        .frame(frame)
+        .backdrop_color(Color32::from_black_alpha(140))
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(egui::RichText::new("Testar este computador").font(theme::semibold(20.0)));
+            ui.add_space(8.0);
+            let Some((report, saved)) = result else {
+                let (done, total) = *shared.progress.lock().unwrap();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Testando… {done}/{total}"));
+                });
+                let message = shared.message.lock().unwrap().clone();
+                if !message.is_empty() {
+                    ui.label(egui::RichText::new(message).color(theme::MUTED));
+                }
+                return;
+            };
+            for c in &report.checks {
+                let (label, color) = match c.status {
+                    Status::Ok => ("OK", theme::ACCENT_SOFT),
+                    Status::Aviso => ("AVISO", Color32::from_rgb(230, 180, 60)),
+                    Status::Falhou => ("FALHOU", theme::RED_HOVER),
+                    Status::Pulado => ("PULADO", theme::MUTED),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .font(theme::semibold(13.0))
+                            .color(color),
+                    );
+                    ui.label(egui::RichText::new(c.name).font(theme::semibold(14.0)));
+                });
+                ui.label(egui::RichText::new(&c.detail).color(theme::MUTED));
+                ui.add_space(6.0);
+            }
+            match &saved {
+                Ok(path) => ui.label(
+                    egui::RichText::new(format!("Salvo em {}", path.display())).color(theme::MUTED),
+                ),
+                Err(e) => ui.label(
+                    egui::RichText::new(format!("Não foi possível salvar: {e}"))
+                        .color(theme::RED_HOVER),
+                ),
+            };
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if widgets::secondary_button(ui, "Copiar").clicked() {
+                    ui.ctx().copy_text(report.to_text());
+                }
+                if let Ok(path) = &saved {
+                    if widgets::secondary_button(ui, "Abrir pasta").clicked() {
+                        open_folder(path.parent().unwrap_or(path));
+                    }
+                }
+                if widgets::secondary_button(ui, "Fechar").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close {
+        app.selftest = None;
+    }
+}
+
+fn open_folder(dir: &std::path::Path) {
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "open"
+    };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
 }

@@ -61,6 +61,17 @@ pub fn d3d() -> Result<&'static D3d, CaptureError> {
         .map_err(|e| CaptureError::Os(e.clone()))
 }
 
+/// Name of the adapter that drives the desktop (for the self-test report).
+pub fn gpu_name() -> Option<String> {
+    let desc = unsafe { d3d().ok()?.adapter.GetDesc1().ok()? };
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    Some(String::from_utf16_lossy(&desc.Description[..len]))
+}
+
 fn create_device() -> ::windows::core::Result<D3d> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;

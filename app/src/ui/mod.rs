@@ -117,6 +117,29 @@ struct Viewer {
     area: Option<tablex_render::Rect>,
 }
 
+/// A self-test running on a worker thread (or finished), shared with the UI.
+#[derive(Default)]
+pub(crate) struct SelfTestShared {
+    /// Latest message from the probes.
+    message: std::sync::Mutex<String>,
+    /// (done, total)
+    progress: std::sync::Mutex<(usize, usize)>,
+    /// Report and where it was saved (or why it was not).
+    result: std::sync::Mutex<Option<(crate::selftest::Report, Result<std::path::PathBuf, String>)>>,
+}
+
+struct UiPrompt {
+    shared: Arc<SelfTestShared>,
+    ctx: egui::Context,
+}
+
+impl crate::selftest::Prompt for UiPrompt {
+    fn say(&self, text: &str) {
+        *self.shared.message.lock().unwrap() = text.to_string();
+        self.ctx.request_repaint();
+    }
+}
+
 pub struct App {
     peer: PeerHandle,
     gfx: Gfx,
@@ -170,6 +193,8 @@ pub struct App {
     started: Instant,
     /// Version already announced with a toast.
     update_announced: Option<String>,
+    /// The self-test window (running or showing its result).
+    selftest: Option<Arc<SelfTestShared>>,
 }
 
 impl App {
@@ -238,6 +263,7 @@ impl App {
             updater: crate::update::Updater::new(),
             started: Instant::now(),
             update_announced: None,
+            selftest: None,
             focus_logged: None,
             toast: None,
             kvm_local: false,
@@ -248,6 +274,30 @@ impl App {
             applied_size: None,
             last_log: Instant::now(),
         }
+    }
+
+    /// Starts the self-test on a worker thread. Monitors are read here, on the
+    /// UI thread, because macOS only allows that on the main thread.
+    pub(crate) fn start_selftest(&mut self, ctx: &egui::Context) {
+        if !matches!(self.mode, Mode::Idle) || self.sharing.is_some() || self.selftest.is_some() {
+            return;
+        }
+        crate::selftest::capture_monitors();
+        let shared = Arc::new(SelfTestShared::default());
+        self.selftest = Some(shared.clone());
+        let prompt = UiPrompt {
+            shared,
+            ctx: ctx.clone(),
+        };
+        std::thread::spawn(move || {
+            let report = crate::selftest::run(&prompt, |done, total| {
+                *prompt.shared.progress.lock().unwrap() = (done, total);
+                prompt.ctx.request_repaint();
+            });
+            let saved = report.save().map_err(|e| e.to_string());
+            *prompt.shared.result.lock().unwrap() = Some((report, saved));
+            prompt.ctx.request_repaint();
+        });
     }
 
     /// Re-reads the OS permission state (cheap) about once a second.
@@ -1008,6 +1058,7 @@ impl eframe::App for App {
         }
 
         self.dialogs(&ctx);
+        main_view::selftest_window(self, &ctx);
         overlay::show(self, &ctx);
         self.update_remote_control(&ctx);
         if let Some(info) = &self.sharing {

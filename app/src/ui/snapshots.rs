@@ -68,6 +68,36 @@ fn snapshots() {
     });
     save(&mut h, "1b-main-seguranca");
 
+    // Self-test result window.
+    let mut h = app_harness(MAIN_SIZE, |app| {
+        use crate::selftest::{Check, Report, Status};
+        let shared = std::sync::Arc::new(super::SelfTestShared::default());
+        let report = Report {
+            header: String::new(),
+            checks: vec![
+                Check {
+                    name: "Monitores",
+                    status: Status::Ok,
+                    detail: "Monitor 1: 2560x1440, escala 2.00, 60 Hz, principal".into(),
+                },
+                Check {
+                    name: "Codificador",
+                    status: Status::Aviso,
+                    detail: "usando o codificador de software".into(),
+                },
+                Check {
+                    name: "Som",
+                    status: Status::Falhou,
+                    detail: "nenhum dispositivo de saída".into(),
+                },
+            ],
+        };
+        let path = std::path::PathBuf::from("/Users/teste/TableX/autoteste-20261215-120000.txt");
+        *shared.result.lock().unwrap() = Some((report, Ok(path)));
+        app.selftest = Some(shared);
+    });
+    save(&mut h, "1c-autoteste");
+
     let mut h = app_harness(SHARING_SIZE, |app| {
         app.sharing = Some(super::SharingInfo {
             since: Instant::now() - Duration::from_secs(757),

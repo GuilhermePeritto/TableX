@@ -12,7 +12,7 @@ pub mod virtual_display;
 #[cfg(target_os = "windows")]
 mod win;
 #[cfg(target_os = "windows")]
-pub use win::{D3d, VideoConverter, d3d};
+pub use win::{D3d, VideoConverter, d3d, gpu_name};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
