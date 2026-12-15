@@ -10,6 +10,7 @@ mod peer;
 mod permissions;
 mod remote;
 mod settings;
+mod summary;
 mod ui;
 mod update;
 
@@ -72,6 +73,7 @@ fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let file = settings::data_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
+        summary::rotate_log(&dir);
         std::fs::File::create(dir.join("tablex.log")).ok()
     });
     let file_layer = file.map(|f| {

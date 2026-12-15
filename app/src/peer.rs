@@ -18,6 +18,7 @@ use tokio::sync::mpsc as tmpsc;
 use crate::media::{Sharing, Stats, Viewing, drop_blocking};
 use crate::remote::{ClipboardSync, Injection};
 use crate::settings::Quality;
+use crate::summary::{Role, SessionSummary};
 
 pub enum Command {
     /// Connect (if needed) and ask to control the remote machine.
@@ -367,10 +368,27 @@ struct State {
     extend: Option<tablex_proto::ExtendRequest>,
     /// Extra screens created for the remote while it controls this machine.
     virtuals: Arc<Mutex<Vec<VirtualDisplay>>>,
+    /// Counters for the session in progress (opened on accept, logged on exit).
+    summary: Option<Arc<SessionSummary>>,
 }
 
 impl State {
+    /// Opens the session summary if none is running.
+    fn begin_summary(&mut self, role: Role) {
+        if self.summary.is_none() {
+            self.summary = Some(Arc::new(SessionSummary::new(role)));
+        }
+    }
+
+    /// Logs and clears the session summary, if any.
+    fn end_summary(&mut self) {
+        if let Some(s) = self.summary.take() {
+            tracing::info!("{}", s.finish());
+        }
+    }
+
     fn reset(&mut self, ctx: &Ctx) {
+        self.end_summary();
         if let Some(s) = self.sharing.take() {
             self.sharing_teardown = Some(drop_blocking(s));
             ctx.notify.send(Event::StoppedSharing);
@@ -496,6 +514,7 @@ async fn run(
         sync_clipboard: true,
         extend: None,
         virtuals: Default::default(),
+        summary: None,
     };
     let mut ping = tokio::time::interval(Duration::from_millis(500));
 
@@ -978,10 +997,15 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
             }),
             Action::DismissAsk => ctx.notify.send(Event::DismissRequest),
             Action::StartViewing(streams) => {
+                st.begin_summary(Role::Controlling);
                 st.pending_view = Some(streams.clone());
                 ctx.notify.send(Event::Controlling(streams));
             }
             Action::StartSharing(streams) => {
+                if st.link.is_none() {
+                    continue;
+                }
+                st.begin_summary(Role::Sharing);
                 let Some(link) = &st.link else { continue };
                 // Capture start waits on the OS; keep it off the async workers.
                 let out = link.datagrams();
@@ -1043,12 +1067,14 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                 }
             }
             Action::StopSharing => {
+                st.end_summary();
                 if let Some(s) = st.sharing.take() {
                     st.sharing_teardown = Some(drop_blocking(s));
                 }
                 ctx.notify.send(Event::StoppedSharing);
             }
             Action::StopViewing => {
+                st.end_summary();
                 if let Some(v) = st.viewing.take() {
                     drop_blocking(v);
                 }
