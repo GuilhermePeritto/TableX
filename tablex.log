@@ -1,0 +1,8 @@
+2026-12-14T18:06:49.572364Z  INFO tablex: listening on 0.0.0.0:47300, device code 0DCD-DC9E-982F-F37E-80F0
+2026-12-14T18:06:55.862744Z  INFO tablex_audio::loopback: audio capture (loopback): Fones de ouvido (High Definition Audio Device) · 48000 Hz · 2 ch
+2026-12-14T18:06:55.862998Z  INFO tablex::remote: input injection started (permission ok, secure input false)
+2026-12-14T18:06:56.785163Z ERROR tablex::media: encoder for display 1 stopped: encoder/decoder stopped requesting input (0x80004005)
+2026-12-14T18:06:56.785512Z  INFO tablex::remote: input injection stopped
+2026-12-14T18:06:56.814154Z ERROR tablex::media: encoder for display 0 stopped: encoder/decoder stopped requesting input (0x80004005)
+2026-12-14T18:06:59.850814Z  WARN tablex::update: update check failed: https://api.github.com/repos/GuilhermePeritto/TableX/releases/latest: status code 403
+2026-12-14T18:07:22.487854Z  INFO tablex::peer: link closed: read: connection lost
