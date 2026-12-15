@@ -686,6 +686,10 @@ fn update_row(app: &mut App, ui: &mut Ui) {
             },
         ),
         State::Failed(e) => ("Falha na atualização".into(), e.clone()),
+        State::TryLater => (
+            "Versão atual".into(),
+            "O GitHub limitou as consultas; tente mais tarde".into(),
+        ),
     };
     let ctx = ui.ctx().clone();
     option_row(ui, ph::ARROWS_CLOCKWISE, &title, &desc, |ui| match &state {
@@ -699,7 +703,7 @@ fn update_row(app: &mut App, ui: &mut Ui) {
                 app.install_update(&ctx);
             }
         }
-        State::Idle | State::UpToDate | State::Failed(_) => {
+        State::Idle | State::UpToDate | State::Failed(_) | State::TryLater => {
             if widgets::secondary_button(ui, "Procurar").clicked() {
                 app.updater.check();
             }

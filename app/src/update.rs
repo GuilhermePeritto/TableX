@@ -10,6 +10,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,43 @@ pub enum State {
     /// Downloaded and verified; installing restarts TableX.
     Ready(Release),
     Failed(String),
+    /// Manual check refused by GitHub's rate limit (403/429).
+    TryLater,
+}
+
+/// What an HTTP error status from the releases API means for the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// No release published yet.
+    UpToDate,
+    /// Rate limited: not an error, try again later.
+    TryLater,
+    Error,
+}
+
+fn classify(status: u16) -> Outcome {
+    match status {
+        404 => Outcome::UpToDate,
+        403 | 429 => Outcome::TryLater,
+        _ => Outcome::Error,
+    }
+}
+
+/// Why a check produced no answer.
+enum CheckError {
+    TryLater,
+    Failed(String),
+}
+
+/// Wait before the next automatic check after `n` consecutive rate limits:
+/// 1 h, then 2 h, then [`RECHECK`].
+fn retry_delay(n: u32) -> Duration {
+    match n {
+        0 => RECHECK,
+        1 => Duration::from_secs(3600),
+        2 => Duration::from_secs(2 * 3600),
+        _ => RECHECK,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +90,8 @@ pub struct Release {
 pub struct Updater {
     state: Arc<Mutex<State>>,
     last_check: Option<Instant>,
+    /// Consecutive rate-limited checks (drives [`retry_delay`]).
+    rate_limited: Arc<AtomicU32>,
 }
 
 impl Updater {
@@ -64,6 +104,7 @@ impl Updater {
         Self {
             state: Arc::new(Mutex::new(state)),
             last_check: None,
+            rate_limited: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -75,23 +116,29 @@ impl Updater {
         *state.lock().unwrap() = s;
     }
 
-    /// Automatic check: shortly after start, then every 6 h.
+    /// Automatic check: shortly after start, then every 6 h (longer gaps
+    /// of 1 h, 2 h, 6 h while GitHub rate limits us).
     pub fn tick(&mut self, enabled: bool, started: Instant) {
         if !enabled || started.elapsed() < Duration::from_secs(10) {
             return;
         }
-        if self.last_check.is_none_or(|t| t.elapsed() > RECHECK)
+        let delay = retry_delay(self.rate_limited.load(Ordering::Relaxed));
+        if self.last_check.is_none_or(|t| t.elapsed() > delay)
             && matches!(
                 self.state(),
-                State::Idle | State::UpToDate | State::Failed(_)
+                State::Idle | State::UpToDate | State::Failed(_) | State::TryLater
             )
         {
-            self.check();
+            self.run_check(false);
         }
     }
 
-    /// Looks for a newer release (background thread).
+    /// Manual check ("Procurar"): looks for a newer release (background thread).
     pub fn check(&mut self) {
+        self.run_check(true);
+    }
+
+    fn run_check(&mut self, manual: bool) {
         if matches!(
             self.state(),
             State::Unavailable | State::Checking | State::Downloading { .. } | State::Ready(_)
@@ -99,16 +146,28 @@ impl Updater {
             return;
         }
         self.last_check = Some(Instant::now());
+        let previous = self.state();
         Self::set(&self.state, State::Checking);
         let state = self.state.clone();
+        let rate_limited = self.rate_limited.clone();
         std::thread::spawn(move || {
-            let next = match latest() {
+            let result = latest();
+            if !matches!(result, Err(CheckError::TryLater)) {
+                rate_limited.store(0, Ordering::Relaxed);
+            }
+            let next = match result {
                 Ok(Some(r)) => {
                     tracing::info!("update {} available", r.version);
                     State::Available(r)
                 }
                 Ok(None) => State::UpToDate,
-                Err(e) => {
+                Err(CheckError::TryLater) => {
+                    let n = rate_limited.load(Ordering::Relaxed).saturating_add(1);
+                    rate_limited.store(n, Ordering::Relaxed);
+                    tracing::info!("update check rate limited (#{n})");
+                    if manual { State::TryLater } else { previous }
+                }
+                Err(CheckError::Failed(e)) => {
                     tracing::warn!("update check failed: {e}");
                     State::Failed("Não foi possível procurar atualizações agora.".into())
                 }
@@ -226,7 +285,8 @@ fn agent() -> ureq::Agent {
 }
 
 /// The newest published release, if newer than this build.
-fn latest() -> Result<Option<Release>, String> {
+fn latest() -> Result<Option<Release>, CheckError> {
+    let fail = |e: &dyn std::fmt::Display| CheckError::Failed(e.to_string());
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let response = agent()
         .get(&url)
@@ -234,13 +294,18 @@ fn latest() -> Result<Option<Release>, String> {
         .call();
     let response = match response {
         Ok(r) => r,
-        // No release published yet.
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(ureq::Error::Status(code, _)) => match classify(code) {
+            Outcome::UpToDate => return Ok(None),
+            Outcome::TryLater => return Err(CheckError::TryLater),
+            Outcome::Error => return Err(CheckError::Failed(format!("HTTP {code}"))),
+        },
+        Err(e) => return Err(fail(&e)),
     };
-    let body = response.into_string().map_err(|e| e.to_string())?;
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let tag = json["tag_name"].as_str().ok_or("release sem tag")?;
+    let body = response.into_string().map_err(|e| fail(&e))?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| fail(&e))?;
+    let tag = json["tag_name"]
+        .as_str()
+        .ok_or_else(|| fail(&"release sem tag"))?;
     if !is_newer(tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
@@ -447,6 +512,22 @@ fn install(_file: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_rate_limit() {
+        assert_eq!(classify(403), Outcome::TryLater);
+        assert_eq!(classify(429), Outcome::TryLater);
+        assert_eq!(classify(404), Outcome::UpToDate);
+        assert_eq!(classify(500), Outcome::Error);
+    }
+
+    #[test]
+    fn spaces_retries_1h_2h_6h() {
+        assert_eq!(retry_delay(0), RECHECK);
+        assert_eq!(retry_delay(1), Duration::from_secs(3600));
+        assert_eq!(retry_delay(2), Duration::from_secs(7200));
+        assert_eq!(retry_delay(3), RECHECK);
+    }
 
     #[test]
     fn compares_versions() {
