@@ -896,9 +896,8 @@ impl App {
                     }
                     self.cursor_shape = Some(c);
                 }
-                Event::OfferMicDriver => {
-                    self.mic_offer = self.sharing.is_some();
-                }
+                // Only sent during a sharing session; its end clears it.
+                Event::OfferMicDriver => self.mic_offer = true,
                 Event::Notice(msg) => {
                     self.notice = Some(msg.clone());
                     if self.controlling() || self.sharing.is_some() {

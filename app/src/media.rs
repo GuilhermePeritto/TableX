@@ -472,7 +472,7 @@ fn mic_receiver(
                     s.mic_received.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(prev) = last_seq {
-                    gaps += u64::from(packet.seq.wrapping_sub(prev).saturating_sub(1));
+                    gaps += mic_gap(prev, packet.seq);
                 }
                 last_seq = Some(packet.seq);
                 if player.is_none() && tried.is_none_or(|t| t.elapsed() >= MIC_RETRY) {
@@ -504,6 +504,17 @@ fn mic_receiver(
         })
         .ok()?;
     Some(tx)
+}
+
+/// Packets lost between `prev` and `seq`. A big jump means the sender
+/// restarted its count (not 5 minutes of loss): nothing counted.
+fn mic_gap(prev: u16, seq: u16) -> u64 {
+    let missing = seq.wrapping_sub(prev).saturating_sub(1);
+    if missing < 1000 {
+        u64::from(missing)
+    } else {
+        0
+    }
 }
 
 fn open_mic_output(log: bool) -> Option<tablex_audio::Player> {
@@ -566,13 +577,17 @@ fn mic_sender(
             let mut capture: Option<tablex_audio::MicCapture> = None;
             let mut told = false;
             let mut want = on;
+            // One framer for the session: its seq keeps counting across
+            // mute/unmute, so the Mac does not take the restart for losses.
+            let framer = Arc::new(Mutex::new(tablex_audio::Framer::with_kind(
+                tablex_proto::audio::Kind::Mic,
+            )));
             loop {
                 if want && capture.is_none() {
-                    let mut framer =
-                        tablex_audio::Framer::with_kind(tablex_proto::audio::Kind::Mic);
+                    let framer = framer.clone();
                     let (out, sent, summary) = (out.clone(), sent.clone(), summary.clone());
                     match tablex_audio::MicCapture::start(Box::new(move |chunk| {
-                        framer.push(
+                        framer.lock().unwrap().push(
                             chunk.channels,
                             chunk.rate,
                             &chunk.samples,
@@ -1086,6 +1101,15 @@ mod tests {
         assert!(!wants_mic(Some(Os::MacOs), true));
         assert!(!wants_mic(Some(Os::Windows), false));
         assert!(!wants_mic(None, false));
+    }
+
+    #[test]
+    fn mic_gaps_ignore_a_restarted_count() {
+        assert_eq!(mic_gap(10, 11), 0);
+        assert_eq!(mic_gap(10, 14), 3);
+        assert_eq!(mic_gap(u16::MAX, 1), 1);
+        // Sender restarted at 0 after seq 30 000: not 35 000 losses.
+        assert_eq!(mic_gap(30_000, 0), 0);
     }
 
     #[test]

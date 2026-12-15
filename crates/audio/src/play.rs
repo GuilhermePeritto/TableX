@@ -291,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn mic_buffer_targets_15ms() {
+    fn mic_buffer_stays_under_40ms_trimming_to_15ms() {
         let p = Player::buffered(48_000, 2, MIC_TARGET_MS, MIC_MAX_MS);
         for seq in 0..10 {
             p.push(&AudioPacket {
@@ -303,7 +303,8 @@ mod tests {
             });
         }
         // 10 packets = 50 ms: the 9th goes over the 40 ms cap and the
-        // buffer drops back to the 15 ms target; the 10th adds 5 ms.
+        // buffer drops back to the 15 ms target; the 10th adds 5 ms, so
+        // it ends at ~20 ms, never above 40.
         let (level, _) = p.level();
         assert!(level <= 40.0, "{level} ms");
         assert!((level - 20.0).abs() < 1.0, "{level} ms");

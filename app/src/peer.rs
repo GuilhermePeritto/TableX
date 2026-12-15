@@ -1218,7 +1218,6 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                     Ok(Ok(s)) => {
                         st.sharing = Some(s);
                         st.update_mute();
-                        st.offer_mic_driver(ctx);
                         if st.session.policy.allow_control {
                             match Injection::start() {
                                 Ok(i) => st.injection = Some(i),
@@ -1237,6 +1236,8 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                             .as_ref()
                             .map_or("?".into(), |r| r.name.clone());
                         ctx.notify.send(Event::Sharing { with });
+                        // After `Sharing`: the UI shows the offer over the session.
+                        st.offer_mic_driver(ctx);
                     }
                     failed => {
                         let e = match failed {
