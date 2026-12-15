@@ -7,6 +7,7 @@
 //! both, behind a small jitter buffer. Wire format: [`tablex_proto::audio`].
 
 mod framer;
+pub mod mute;
 mod play;
 mod synthetic;
 
@@ -40,6 +41,15 @@ pub struct PcmChunk {
 pub trait SystemAudioCapture: Send {
     fn start(&mut self, on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Result<(), AudioError>;
     fn stop(&mut self);
+}
+
+/// What the system capture saw (format, dropped buffers and why), for the
+/// self-test. Empty where there is nothing to report.
+pub fn capture_notes() -> String {
+    #[cfg(target_os = "macos")]
+    return macos::notes();
+    #[allow(unreachable_code)]
+    String::new()
 }
 
 pub fn system_capture() -> Result<Box<dyn SystemAudioCapture>, AudioError> {

@@ -371,6 +371,13 @@ struct State {
     virtuals: Arc<Mutex<Vec<VirtualDisplay>>>,
     /// Counters for the session in progress (opened on accept, logged on exit).
     summary: Option<Arc<SessionSummary>>,
+    /// This Mac's speakers were muted for a Windows controller (restore at end).
+    muted: bool,
+}
+
+/// Where the Mac's sound is saved while a Windows PC controls it.
+pub fn mute_file() -> Option<std::path::PathBuf> {
+    Some(crate::settings::data_dir()?.join("som-restaurar.json"))
 }
 
 impl State {
@@ -380,10 +387,42 @@ impl State {
         self.summary = Some(Arc::new(SessionSummary::new(role)));
     }
 
-    /// Logs and clears the session summary, if any.
+    /// Logs and clears the session summary, if any. Every way a session ends
+    /// passes here, so the sound comes back here too.
     fn end_summary(&mut self) {
+        self.end_mute();
         if let Some(s) = self.summary.take() {
             tracing::info!("{}", s.finish());
+        }
+    }
+
+    /// Sharing to a Windows controller: the person listens on the PC's
+    /// headset, so this Mac's speakers go quiet (saved first, see
+    /// [`tablex_audio::mute`]). Failing only leaves the sound on.
+    fn begin_mute(&mut self) {
+        let windows = self
+            .session
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.os == Os::Windows);
+        if !cfg!(target_os = "macos") || !windows || self.muted {
+            return;
+        }
+        let Some(file) = mute_file() else { return };
+        match tablex_audio::mute::begin(&file) {
+            Ok(()) => self.muted = true,
+            Err(e) => tracing::warn!("could not mute this Mac: {e}"),
+        }
+    }
+
+    fn end_mute(&mut self) {
+        if !std::mem::take(&mut self.muted) {
+            return;
+        }
+        if let Some(file) = mute_file()
+            && let Err(e) = tablex_audio::mute::end(&file)
+        {
+            tracing::warn!("could not restore this Mac's sound: {e}");
         }
     }
 
@@ -515,6 +554,7 @@ async fn run(
         extend: None,
         virtuals: Default::default(),
         summary: None,
+        muted: false,
     };
     let mut ping = tokio::time::interval(Duration::from_millis(500));
 
@@ -821,6 +861,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
             let mut actions = st.session.stop_controlling();
             actions.extend(st.session.stop_sharing());
             apply(actions, st, ctx).await;
+            st.end_mute();
             // Let the stop messages go out, then close the connection: the
             // other side ends its session at once (no 6 s timeout).
             tokio::time::sleep(Duration::from_millis(120)).await;
@@ -854,6 +895,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                         })
                     },
                     st.audio_play.clone(),
+                    st.summary.clone(),
                 ) {
                     Ok(v) => st.viewing = Some(v),
                     Err(e) => {
@@ -1058,13 +1100,15 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                     let _ = commands.send(Command::SendControl(msg));
                 });
                 let share_audio = st.audio_share.clone();
+                let summary = st.summary.clone();
                 match tokio::task::spawn_blocking(move || {
-                    Sharing::start(&s2, out, on_error, control, share_audio)
+                    Sharing::start(&s2, out, on_error, control, share_audio, summary)
                 })
                 .await
                 {
                     Ok(Ok(s)) => {
                         st.sharing = Some(s);
+                        st.begin_mute();
                         if st.session.policy.allow_control {
                             match Injection::start() {
                                 Ok(i) => st.injection = Some(i),

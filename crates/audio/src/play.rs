@@ -71,6 +71,7 @@ pub struct Player {
     buffer: Arc<Mutex<Buffer>>,
     rate: u32,
     channels: usize,
+    device: String,
     resampler: Mutex<Option<(u8, Resampler)>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -81,8 +82,9 @@ impl Player {
     /// Opens the default output device. The cpal stream lives on its own
     /// thread (it is not `Send` on every platform).
     pub fn start() -> Result<Self, AudioError> {
-        let (tx, rx) =
-            std::sync::mpsc::channel::<Result<(u32, usize, Arc<Mutex<Buffer>>), AudioError>>();
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<(u32, usize, String, Arc<Mutex<Buffer>>), AudioError>,
+        >();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -121,15 +123,13 @@ impl Player {
                         )
                         .map_err(|e| AudioError::Os(e.to_string()))?;
                     stream.play().map_err(|e| AudioError::Os(e.to_string()))?;
-                    tracing::info!(
-                        "audio output: {} · {rate} Hz · {channels} ch",
-                        device.name().unwrap_or_default()
-                    );
-                    Ok((stream, rate, channels, buffer))
+                    let name = device.name().unwrap_or_default();
+                    tracing::info!("audio output: {name} · {rate} Hz · {channels} ch");
+                    Ok((stream, rate, channels, name, buffer))
                 })();
                 match opened {
-                    Ok((stream, rate, channels, buffer)) => {
-                        let _ = tx.send(Ok((rate, channels, buffer)));
+                    Ok((stream, rate, channels, name, buffer)) => {
+                        let _ = tx.send(Ok((rate, channels, name, buffer)));
                         while !stop2.load(Ordering::Relaxed) {
                             std::thread::park_timeout(Duration::from_millis(200));
                         }
@@ -141,18 +141,24 @@ impl Player {
                 }
             })
             .map_err(|e| AudioError::Os(e.to_string()))?;
-        let (rate, channels, buffer) = rx
+        let (rate, channels, device, buffer) = rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| AudioError::Os("a saída de áudio não abriu".into()))??;
         Ok(Self {
             buffer,
             rate,
             channels,
+            device,
             resampler: Mutex::new(None),
             stop,
             thread: Some(thread),
             scratch: Mutex::new((Vec::new(), Vec::new())),
         })
+    }
+
+    /// Name of the output device it plays on.
+    pub fn device_name(&self) -> String {
+        self.device.clone()
     }
 
     /// Queues one received packet.

@@ -35,6 +35,11 @@ fn main() -> anyhow::Result<()> {
         return selftest::cli();
     }
 
+    // The app stopped during a session with this Mac muted: sound back on.
+    if let Some(file) = peer::mute_file() {
+        tablex_audio::mute::restore_pending(&file);
+    }
+
     let name = gethostname::gethostname().to_string_lossy().into_owned();
     let name = name.trim_end_matches(".local").to_string();
     let settings = settings::Settings::load();

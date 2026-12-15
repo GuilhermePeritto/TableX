@@ -4,7 +4,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -88,7 +88,13 @@ pub trait Probe: Send {
 
 /// Every probe, in the order they run. Later tasks add theirs here.
 pub fn probes() -> Vec<Box<dyn Probe>> {
-    vec![Box::new(Monitors), Box::new(Video), Box::new(Keyboard)]
+    vec![
+        Box::new(Monitors),
+        Box::new(Video),
+        Box::new(Keyboard),
+        Box::new(SystemSound),
+        Box::new(Playback),
+    ]
 }
 
 pub fn run(prompt: &dyn Prompt, progress: impl Fn(usize, usize)) -> Report {
@@ -282,6 +288,219 @@ impl Probe for Keyboard {
             name,
             status,
             detail,
+        }
+    }
+}
+
+// -------------------------------------------------------------------- sound
+
+/// A capture counts as hearing something above this peak (full scale = 1).
+const SOUND_PEAK: f32 = 0.01;
+/// How long each listening phase plays sounds.
+const SOUND_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the system capture delivered during one phase.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Heard {
+    chunks: u64,
+    peak: f32,
+}
+
+impl Heard {
+    fn sound(&self) -> bool {
+        self.chunks > 0 && self.peak > SOUND_PEAK
+    }
+
+    fn describe(&self) -> String {
+        format!("{} blocos, pico {:.3}", self.chunks, self.peak)
+    }
+}
+
+/// `normal`: sounds played with the speakers on; `muted`: the same with the
+/// Mac muted as in a session (`None`: not measured, e.g. on Windows;
+/// `Some(Err)`: muting failed).
+fn sound_verdict(normal: Heard, muted: Option<&Result<Heard, String>>) -> (Status, &'static str) {
+    if !normal.sound() {
+        return (Status::Falhou, "a captura não ouviu os sons de teste");
+    }
+    match muted {
+        None => (Status::Ok, ""),
+        Some(Ok(m)) if m.sound() => (Status::Ok, ""),
+        Some(Ok(_)) => (Status::Falhou, "captura silencia com o Mac mudo"),
+        Some(Err(_)) => (Status::Aviso, "não foi possível deixar o Mac mudo"),
+    }
+}
+
+/// Plays `secs` of a 440 Hz tone through `player`, paced like a session.
+fn play_tone(player: &tablex_audio::Player, secs: f32) {
+    use tablex_proto::audio::{AudioPacket, FRAME, RATE};
+    let packets = (secs * RATE as f32 / FRAME as f32) as usize;
+    let start = std::time::Instant::now();
+    for seq in 0..packets {
+        let samples = (0..FRAME)
+            .flat_map(|i| {
+                let t = (seq * FRAME + i) as f32 / RATE as f32;
+                let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.3 * i16::MAX as f32;
+                [v as i16, v as i16]
+            })
+            .collect();
+        player.push(&AudioPacket {
+            seq: seq as u16,
+            capture_us: 0,
+            channels: 2,
+            samples,
+        });
+        // Stay just ahead of playback (the jitter buffer holds ~20-60 ms).
+        let due = std::time::Duration::from_secs_f32((seq + 1) as f32 * FRAME as f32 / RATE as f32);
+        std::thread::sleep(due.saturating_sub(start.elapsed()));
+    }
+}
+
+/// Plays the test sounds for [`SOUND_WINDOW`]: three system pings on the
+/// Mac, a tone through the app's own player on Windows.
+fn play_test_sounds(player: Option<&tablex_audio::Player>) {
+    if let Some(player) = player {
+        play_tone(player, SOUND_WINDOW.as_secs_f32());
+        return;
+    }
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        if let Ok(c) = std::process::Command::new("afplay")
+            .arg("/System/Library/Sounds/Ping.aiff")
+            .spawn()
+        {
+            children.push(c);
+        }
+        std::thread::sleep(SOUND_WINDOW / 3);
+    }
+    for mut c in children {
+        let _ = c.wait();
+    }
+}
+
+/// The system capture used in sessions (ScreenCaptureKit on the Mac, WASAPI
+/// loopback on Windows) must hear what this computer plays; on the Mac also
+/// while muted for a Windows controller.
+struct SystemSound;
+
+impl Probe for SystemSound {
+    fn name(&self) -> &'static str {
+        "Som do sistema"
+    }
+
+    fn run(&mut self, ui: &dyn Prompt) -> Check {
+        let name = self.name();
+        let mac = cfg!(target_os = "macos");
+        if !mac && !cfg!(target_os = "windows") {
+            return Check {
+                name,
+                status: Status::Pulado,
+                detail: "só no Mac e no Windows".into(),
+            };
+        }
+        let fail = |detail: String| Check {
+            name,
+            status: Status::Falhou,
+            detail,
+        };
+        // Windows: the loopback hears what the app's own player plays.
+        let player = if mac {
+            None
+        } else {
+            match tablex_audio::Player::start() {
+                Ok(p) => Some(p),
+                Err(e) => return fail(format!("a saída de som não abriu: {e}")),
+            }
+        };
+        let mut capture = match tablex_audio::system_capture() {
+            Ok(c) => c,
+            Err(e) => return fail(format!("a captura não está disponível: {e}")),
+        };
+        let heard = Arc::new(Mutex::new(Heard::default()));
+        let sink = heard.clone();
+        let started = capture.start(Box::new(move |chunk| {
+            let mut h = sink.lock().unwrap();
+            h.chunks += 1;
+            h.peak = chunk.samples.iter().fold(h.peak, |p, s| p.max(s.abs()));
+        }));
+        if let Err(e) = started {
+            let hint = if mac {
+                " (o TableX precisa da permissão de Gravação de Tela)"
+            } else {
+                ""
+            };
+            return fail(format!("a captura não abriu: {e}{hint}"));
+        }
+        let listen = || {
+            *heard.lock().unwrap() = Heard::default();
+            play_test_sounds(player.as_ref());
+            *heard.lock().unwrap()
+        };
+        ui.say(if mac {
+            "Tocando sons de teste (3 s) e depois de novo com o Mac mudo (3 s)."
+        } else {
+            "Tocando um tom de teste (3 s)."
+        });
+        let normal = listen();
+        // Muted exactly as in a session, restored right after.
+        let muted = mac.then(|| match crate::peer::mute_file() {
+            None => Err("pasta de dados indisponível".to_string()),
+            Some(file) => tablex_audio::mute::begin(&file)
+                .map_err(|e| e.to_string())
+                .map(|()| {
+                    let h = listen();
+                    if let Err(e) = tablex_audio::mute::end(&file) {
+                        tracing::warn!("self-test: could not restore the sound: {e}");
+                    }
+                    h
+                }),
+        });
+        capture.stop();
+        let (status, cause) = sound_verdict(normal, muted.as_ref());
+        let mut parts = vec![format!("normal: {}", normal.describe())];
+        match &muted {
+            Some(Ok(m)) => parts.push(format!("mudo: {}", m.describe())),
+            Some(Err(e)) => parts.push(format!("mudo: {e}")),
+            None => {}
+        }
+        let notes = tablex_audio::capture_notes();
+        if !notes.is_empty() {
+            parts.push(notes);
+        }
+        if !cause.is_empty() {
+            parts.insert(0, cause.to_string());
+        }
+        Check {
+            name,
+            status,
+            detail: parts.join("; "),
+        }
+    }
+}
+
+/// The player used for the remote's sound opens and plays 1 s of a tone.
+struct Playback;
+
+impl Probe for Playback {
+    fn name(&self) -> &'static str {
+        "Reprodução"
+    }
+
+    fn run(&mut self, _ui: &dyn Prompt) -> Check {
+        match tablex_audio::Player::start() {
+            Ok(player) => {
+                play_tone(&player, 1.0);
+                Check {
+                    name: self.name(),
+                    status: Status::Ok,
+                    detail: format!("tom de 440 Hz tocado em: {}", player.device_name()),
+                }
+            }
+            Err(e) => Check {
+                name: self.name(),
+                status: Status::Falhou,
+                detail: format!("a saída de som não abriu: {e}"),
+            },
         }
     }
 }
@@ -857,6 +1076,28 @@ mod tests {
         assert_eq!(percentile(&v, 0.5), 50.0);
         assert_eq!(percentile(&v, 0.95), 95.0);
         assert_eq!(percentile(&[], 0.95), 0.0);
+    }
+
+    #[test]
+    fn sound_verdicts() {
+        let loud = Heard {
+            chunks: 300,
+            peak: 0.4,
+        };
+        let silent = Heard {
+            chunks: 300,
+            peak: 0.0,
+        };
+        let nothing = Heard::default();
+        assert_eq!(sound_verdict(loud, None).0, Status::Ok);
+        assert_eq!(sound_verdict(loud, Some(&Ok(loud))).0, Status::Ok);
+        assert_eq!(sound_verdict(nothing, None).0, Status::Falhou);
+        assert_eq!(sound_verdict(silent, Some(&Ok(loud))).0, Status::Falhou);
+        assert_eq!(
+            sound_verdict(loud, Some(&Ok(silent))),
+            (Status::Falhou, "captura silencia com o Mac mudo")
+        );
+        assert_eq!(sound_verdict(loud, Some(&Err("x".into()))).0, Status::Aviso);
     }
 
     #[test]

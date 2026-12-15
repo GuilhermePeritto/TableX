@@ -1,8 +1,10 @@
 //! macOS: system audio through ScreenCaptureKit (macOS 13+). Uses the
 //! Screen Recording permission the app already has; TableX's own sounds are
-//! excluded. A 2×2 px, 1 fps video stream is required by the API and ignored.
+//! excluded. A 2×2 px, 1 fps video stream is required by the API: it gets an
+//! output of its own that drops the frames, so no frame goes unhandled.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,8 +13,11 @@ use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentif
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
-use objc2_core_media::{CMBlockBuffer, CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioStreamBasicDescription};
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMBlockBuffer, CMSampleBuffer, CMTime,
+    CMTimeFlags,
+};
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
@@ -25,6 +30,89 @@ const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 /// kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment
 const ASSURE_16_BYTE_ALIGNMENT: u32 = 1 << 0;
+/// kAudioFormatLinearPCM ('lpcm') and its flags.
+const LINEAR_PCM: u32 = 0x6c70636d;
+const FLAG_FLOAT: u32 = 1 << 0;
+const FLAG_NON_INTERLEAVED: u32 = 1 << 5;
+
+/// What the capture has seen since it started: the audio format, and the
+/// buffers it had to drop (the first of each reason). Logged once each and
+/// read by the self-test through [`notes`].
+struct Diagnostics {
+    format: Option<String>,
+    reasons: Vec<(&'static str, String)>,
+}
+
+static DIAGNOSTICS: Mutex<Diagnostics> = Mutex::new(Diagnostics {
+    format: None,
+    reasons: Vec::new(),
+});
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn reset_diagnostics() {
+    let mut d = DIAGNOSTICS.lock().unwrap();
+    d.format = None;
+    d.reasons.clear();
+    DROPPED.store(0, Ordering::Relaxed);
+}
+
+/// The format seen and why buffers were dropped, in Portuguese (self-test).
+pub fn notes() -> String {
+    let d = DIAGNOSTICS.lock().unwrap();
+    let mut out = format!(
+        "formato: {}",
+        d.format
+            .as_deref()
+            .unwrap_or("nenhum buffer de áudio recebido")
+    );
+    let dropped = DROPPED.load(Ordering::Relaxed);
+    if dropped > 0 {
+        let reasons: Vec<&str> = d.reasons.iter().map(|(_, r)| r.as_str()).collect();
+        out.push_str(&format!(
+            "; {dropped} buffers descartados ({})",
+            reasons.join("; ")
+        ));
+    }
+    out
+}
+
+fn note_format(asbd: &AudioStreamBasicDescription) {
+    let mut d = DIAGNOSTICS.lock().unwrap();
+    if d.format.is_none() {
+        let text = describe(asbd);
+        tracing::info!("audio capture format: {text}");
+        d.format = Some(text);
+    }
+}
+
+/// Counts a dropped buffer; the first of each `kind` is logged and kept.
+fn note_drop(kind: &'static str, detail: String) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    let mut d = DIAGNOSTICS.lock().unwrap();
+    if !d.reasons.iter().any(|(k, _)| *k == kind) {
+        tracing::warn!("audio capture: buffer dropped: {detail}");
+        d.reasons.push((kind, detail));
+    }
+}
+
+fn describe(a: &AudioStreamBasicDescription) -> String {
+    let kind = if a.mFormatID != LINEAR_PCM {
+        format!("codificado (0x{:08x})", a.mFormatID)
+    } else if a.mFormatFlags & FLAG_FLOAT != 0 {
+        "float".into()
+    } else {
+        "inteiro".into()
+    };
+    let layout = if a.mFormatFlags & FLAG_NON_INTERLEAVED != 0 {
+        "não intercalado"
+    } else {
+        "intercalado"
+    };
+    format!(
+        "{:.0} Hz, {} canais, {} bits {kind}, {layout}",
+        a.mSampleRate, a.mChannelsPerFrame, a.mBitsPerChannel
+    )
+}
 
 pub struct ScreenAudio {
     stream: Option<Retained<SCStream>>,
@@ -86,6 +174,7 @@ unsafe fn objc2_core_graphics_main() -> u32 {
 impl SystemAudioCapture for ScreenAudio {
     fn start(&mut self, on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Result<(), AudioError> {
         self.stop();
+        reset_diagnostics();
         let display = main_display()?;
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
@@ -130,6 +219,14 @@ impl SystemAudioCapture for ScreenAudio {
                 .addStreamOutput_type_sampleHandlerQueue_error(
                     ProtocolObject::from_ref(&*output),
                     SCStreamOutputType::Audio,
+                    Some(&queue),
+                )
+                .map_err(|e| err(&e))?;
+            // The (mandatory) video, dropped in `did_output`.
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
                     Some(&queue),
                 )
                 .map_err(|e| err(&e))?;
@@ -191,6 +288,7 @@ define_class!(
             sample: &CMSampleBuffer,
             kind: SCStreamOutputType,
         ) {
+            // Screen frames only keep the stream going: dropped.
             if kind == SCStreamOutputType::Audio {
                 self.handle(sample);
             }
@@ -214,8 +312,9 @@ impl AudioOutput {
     }
 
     fn handle(&self, sample: &CMSampleBuffer) {
-        let Some(samples) = (unsafe { interleaved_f32(sample) }) else {
-            return;
+        let (samples, rate) = match unsafe { interleaved_f32(sample) } {
+            Ok(audio) => audio,
+            Err((kind, detail)) => return note_drop(kind, detail),
         };
         let capture_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -223,7 +322,7 @@ impl AudioOutput {
         if let Ok(mut cb) = self.ivars().on_chunk.lock() {
             cb(PcmChunk {
                 channels: CHANNELS,
-                rate: RATE,
+                rate,
                 samples,
                 capture_us,
             });
@@ -231,19 +330,65 @@ impl AudioOutput {
     }
 }
 
-/// The sample buffer's audio as interleaved f32 stereo. ScreenCaptureKit
-/// delivers float32, usually one buffer per channel (non-interleaved).
-unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
-    // Room for up to 8 AudioBuffers after the list header.
-    let mut storage = [0u64; 32];
+/// Why a buffer was dropped: a short kind (one log per kind) and the detail.
+type Dropped = (&'static str, String);
+
+/// The sample buffer's audio as interleaved f32 stereo, with its rate.
+/// ScreenCaptureKit delivers float32, usually one buffer per channel
+/// (non-interleaved); anything else is dropped with the reason.
+unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Result<(Vec<f32>, u32), Dropped> {
+    let asbd = unsafe { sample.format_description() }
+        .map(|desc| unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&desc) })
+        .filter(|p| !p.is_null())
+        .map(|p| unsafe { *p });
+    let Some(asbd) = asbd else {
+        return Err(("format", "buffer sem descrição de formato de áudio".into()));
+    };
+    note_format(&asbd);
+    if asbd.mFormatID != LINEAR_PCM
+        || asbd.mFormatFlags & FLAG_FLOAT == 0
+        || asbd.mBitsPerChannel != 32
+    {
+        return Err((
+            "not_f32",
+            format!("formato não é float32: {}", describe(&asbd)),
+        ));
+    }
+    let rate = if asbd.mSampleRate >= 1.0 {
+        asbd.mSampleRate.round() as u32
+    } else {
+        RATE
+    };
+    // Ask for the list's size first: macOS 26 refused a fixed 256-byte list
+    // for every buffer (kCMSampleBufferError_ArrayTooSmall, -12737), which
+    // is why sessions sent no sound at all.
+    let mut needed = 0usize;
+    let status = unsafe {
+        sample.audio_buffer_list_with_retained_block_buffer(
+            &mut needed,
+            std::ptr::null_mut(),
+            0,
+            None,
+            None,
+            ASSURE_16_BYTE_ALIGNMENT,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || needed < std::mem::size_of::<AudioBufferList>() {
+        return Err((
+            "buffer_list_size",
+            format!("tamanho do AudioBufferList indisponível (OSStatus {status}, {needed} bytes)"),
+        ));
+    }
+    // u64 storage keeps the list 8-byte aligned.
+    let mut storage = vec![0u64; needed.div_ceil(8)];
     let list = storage.as_mut_ptr().cast::<AudioBufferList>();
-    let size = std::mem::size_of_val(&storage);
     let mut block: *mut CMBlockBuffer = std::ptr::null_mut();
     let status = unsafe {
         sample.audio_buffer_list_with_retained_block_buffer(
             std::ptr::null_mut(),
             list,
-            size,
+            needed,
             None,
             None,
             ASSURE_16_BYTE_ALIGNMENT,
@@ -251,14 +396,21 @@ unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
         )
     };
     if status != 0 {
-        return None;
+        return Err((
+            "buffer_list",
+            format!("AudioBufferList indisponível (OSStatus {status}, {needed} bytes)"),
+        ));
     }
     // Releases the retained block buffer once the samples are copied.
-    let _block =
-        unsafe { objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new(block)?) };
+    let Some(block) = std::ptr::NonNull::new(block) else {
+        return Err(("no_block", "buffer sem bloco de dados".into()));
+    };
+    let _block = unsafe { objc2_core_foundation::CFRetained::from_raw(block) };
     let count = unsafe { (*list).mNumberBuffers } as usize;
+    let room = (needed - std::mem::offset_of!(AudioBufferList, mBuffers))
+        / std::mem::size_of::<AudioBuffer>();
     let buffers: &[AudioBuffer] =
-        unsafe { std::slice::from_raw_parts((*list).mBuffers.as_ptr(), count.min(8)) };
+        unsafe { std::slice::from_raw_parts((*list).mBuffers.as_ptr(), count.min(room)) };
     let slice = |b: &AudioBuffer| -> &[f32] {
         if b.mData.is_null() {
             return &[];
@@ -270,7 +422,7 @@ unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
             )
         }
     };
-    match buffers {
+    let samples = match buffers {
         // Non-interleaved: one channel per buffer.
         [l, r, ..] if l.mNumberChannels == 1 => {
             let (l, r) = (slice(l), slice(r));
@@ -279,15 +431,23 @@ unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
                 out.push(*a);
                 out.push(*b);
             }
-            Some(out)
+            out
         }
-        [mono] if mono.mNumberChannels == 1 => {
-            Some(slice(mono).iter().flat_map(|s| [*s, *s]).collect())
-        }
+        [mono] if mono.mNumberChannels == 1 => slice(mono).iter().flat_map(|s| [*s, *s]).collect(),
         // Interleaved stereo in one buffer.
-        [both] if both.mNumberChannels == 2 => Some(slice(both).to_vec()),
-        _ => None,
+        [both] if both.mNumberChannels == 2 => slice(both).to_vec(),
+        _ => {
+            let channels: Vec<u32> = buffers.iter().map(|b| b.mNumberChannels).collect();
+            return Err((
+                "layout",
+                format!("disposição inesperada: {count} buffers, canais por buffer {channels:?}"),
+            ));
+        }
+    };
+    if samples.is_empty() {
+        return Err(("empty", "buffer sem amostras".into()));
     }
+    Ok((samples, rate))
 }
 
 #[cfg(test)]

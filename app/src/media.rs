@@ -8,7 +8,7 @@
 //! encoder is busy is skipped, and decoded frames are presented immediately.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
@@ -19,6 +19,8 @@ use tablex_proto::clock::{ClockSync, now_us};
 use tablex_proto::video::flags;
 use tablex_proto::{Control, StreamParams};
 use tablex_render::{Presenter, ViewControls};
+
+use crate::summary::SessionSummary;
 
 /// Datagram payload size (fits a 1500-byte Ethernet MTU with QUIC overhead).
 const DATAGRAM: usize = 1200;
@@ -128,6 +130,7 @@ impl Sharing {
         on_error: OnError,
         control: Arc<dyn Fn(Control) + Send + Sync>,
         share_audio: Arc<AtomicBool>,
+        summary: Option<Arc<SessionSummary>>,
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut sharing = Sharing {
@@ -186,7 +189,14 @@ impl Sharing {
             sharing.capturers.push(capturer);
             sharing.threads.push(thread);
         }
-        sharing.audio = start_audio(out.clone(), share_audio, &control);
+        sharing.audio = start_audio(
+            out.clone(),
+            share_audio,
+            &control,
+            summary,
+            stop.clone(),
+            &mut sharing.threads,
+        );
         // Pointer shape for the viewer's local cursor (sent only on change).
         let stop_cursor = stop.clone();
         sharing.threads.push(
@@ -238,17 +248,28 @@ impl Drop for Sharing {
     }
 }
 
+/// How often the sound counters are logged (and a silent capture noticed).
+const AUDIO_REPORT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Sends this machine's sound (while `share` is on) as 5 ms PCM datagrams.
-/// Failure only costs the sound: the controller is told why.
+/// Failure only costs the sound: the controller is told why. Adds to
+/// `threads` one that logs what was captured and sent every [`AUDIO_REPORT`]
+/// (even when nothing arrives) and ends with `stop`.
 fn start_audio(
     out: DatagramHandle,
     share: Arc<AtomicBool>,
     control: &Arc<dyn Fn(Control) + Send + Sync>,
+    summary: Option<Arc<SessionSummary>>,
+    stop: Arc<AtomicBool>,
+    threads: &mut Vec<JoinHandle<()>>,
 ) -> Option<Box<dyn tablex_audio::SystemAudioCapture>> {
+    let chunks = Arc::new(AtomicU64::new(0));
+    let sent = Arc::new(AtomicU64::new(0));
     let started = tablex_audio::system_capture().and_then(|mut cap| {
         let mut framer = tablex_audio::Framer::new();
-        let (mut sent, mut since) = (0u64, std::time::Instant::now());
+        let (chunks, sent) = (chunks.clone(), sent.clone());
         cap.start(Box::new(move |chunk| {
+            chunks.fetch_add(1, Ordering::Relaxed);
             if !share.load(Ordering::Relaxed) {
                 return;
             }
@@ -259,32 +280,71 @@ fn start_audio(
                 chunk.capture_us,
                 |packet| {
                     if out.send(bytes::Bytes::from(packet.encode())).is_ok() {
-                        sent += 1;
+                        sent.fetch_add(1, Ordering::Relaxed);
+                        if let Some(s) = &summary {
+                            s.audio_sent.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 },
             );
-            if since.elapsed() >= std::time::Duration::from_secs(10) {
-                tracing::info!("audio: sent {sent} packets in the last 10 s");
-                (sent, since) = (0, std::time::Instant::now());
-            }
         }))?;
         Ok(cap)
     });
-    match started {
-        Ok(cap) => Some(cap),
+    let cap = match started {
+        Ok(cap) => cap,
         Err(e) => {
             tracing::warn!("audio capture unavailable: {e}");
             control(Control::Notice {
                 text: format!("O som do outro computador não está disponível: {e}"),
             });
-            None
+            return None;
         }
+    };
+    let control = control.clone();
+    let timer = std::thread::Builder::new()
+        .name("tablex-audio-report".into())
+        .spawn(move || {
+            let mut since = std::time::Instant::now();
+            let mut told = false;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if since.elapsed() < AUDIO_REPORT {
+                    continue;
+                }
+                since = std::time::Instant::now();
+                let (c, s) = (
+                    chunks.swap(0, Ordering::Relaxed),
+                    sent.swap(0, Ordering::Relaxed),
+                );
+                tracing::info!("audio: capture delivered {c} chunks, sent {s} packets in 10 s");
+                // ScreenCaptureKit delivers silence too, so nothing at all
+                // means the capture is broken. (WASAPI loopback delivers
+                // nothing while nothing plays: no notice on Windows.)
+                if c == 0 && cfg!(target_os = "macos") && !told {
+                    told = true;
+                    tracing::warn!(
+                        "audio: capture delivered nothing: {}",
+                        tablex_audio::capture_notes()
+                    );
+                    control(Control::Notice {
+                        text: "O som do Mac não está chegando ao TableX".into(),
+                    });
+                }
+            }
+        });
+    match timer {
+        Ok(timer) => threads.push(timer),
+        Err(e) => tracing::warn!("audio report thread: {e}"),
     }
+    Some(cap)
 }
 
 /// Plays the remote's sound on its own thread (opening the device can take
 /// a moment; the receive task must not wait for it).
-fn audio_receiver(play: Arc<AtomicBool>) -> Option<mpsc::Sender<bytes::Bytes>> {
+fn audio_receiver(
+    play: Arc<AtomicBool>,
+    summary: Option<Arc<SessionSummary>>,
+) -> Option<mpsc::Sender<bytes::Bytes>> {
     let (tx, rx) = mpsc::channel::<bytes::Bytes>();
     std::thread::Builder::new()
         .name("tablex-audio-in".into())
@@ -299,6 +359,9 @@ fn audio_receiver(play: Arc<AtomicBool>) -> Option<mpsc::Sender<bytes::Bytes>> {
                     continue;
                 };
                 received += 1;
+                if let Some(s) = &summary {
+                    s.audio_received.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(prev) = last_seq {
                     gaps += u64::from(packet.seq.wrapping_sub(prev).saturating_sub(1));
                 }
@@ -574,8 +637,9 @@ impl Viewing {
         request_keyframe: impl Fn(Control) + Send + Sync + 'static,
         on_error: OnError,
         play_audio: Arc<AtomicBool>,
+        summary: Option<Arc<SessionSummary>>,
     ) -> anyhow::Result<Self> {
-        let audio = audio_receiver(play_audio);
+        let audio = audio_receiver(play_audio, summary);
         stats.reset();
         let stop = Arc::new(AtomicBool::new(false));
         let request_keyframe: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(request_keyframe);
