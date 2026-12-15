@@ -443,7 +443,9 @@ impl Mft {
         }
 
         // The first frame's longer wait also covers its output: a slow
-        // start must not make the MFT look like it holds frames back.
+        // start must not make the MFT look like it holds frames back. The
+        // decoder shares this driver, so its first frame gets the same 1 s
+        // (intended: hardware decoders have the same cold start).
         let wait = if self.first_input {
             max_wait.max(FIRST_INPUT_WAIT)
         } else {

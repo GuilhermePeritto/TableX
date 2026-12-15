@@ -189,8 +189,9 @@ fn describe_monitors(list: &[tablex_render::Monitor]) -> (Status, String) {
 
 /// Frames each encoder gets (about one second of video).
 const VIDEO_FRAMES: usize = 60;
-/// Encode budget of a hardware encoder (p95).
-const ENCODE_BUDGET_MS: f32 = 4.0;
+/// Encode budget of a hardware encoder (p95): half of the 16 ms end-to-end
+/// budget (Apple M4 VideoToolbox, 1080p HEVC: about 6.7 ms).
+const ENCODE_BUDGET_MS: f32 = 8.0;
 /// Captured images kept per screen and cycled through while encoding
 /// (holding more would stall the capturer's buffer pool).
 const HELD_FRAMES: usize = 8;
@@ -716,6 +717,9 @@ mod tests {
         assert_eq!(ok(&[&fast_hw, &sw]), Status::Ok);
         assert_eq!(ok(&[&broken_hw, &sw]), Status::Aviso);
         assert_eq!(ok(&[&slow_hw]), Status::Aviso);
+        // An M4's VideoToolbox (about 6.7 ms) is within budget.
+        assert_eq!(ok(&[&encoder_run(true, Ok(6.7))]), Status::Ok);
+        assert_eq!(ok(&[&encoder_run(true, Ok(8.0))]), Status::Ok);
         assert_eq!(ok(&[&broken_hw, &broken_sw]), Status::Falhou);
         assert_eq!(video_status(&[], &None), Status::Falhou);
         // Both screens failing together was the real failure: a pair that
