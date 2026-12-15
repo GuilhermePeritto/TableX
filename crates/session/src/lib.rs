@@ -112,6 +112,18 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Text shown when the two computers run different TableX releases.
+/// `remote` is `None` when the other side's Hello could not be decoded.
+pub fn version_mismatch_text(remote: Option<&str>) -> String {
+    match remote {
+        Some(remote) => format!(
+            "O outro computador está com o TableX {remote}; este está com o {}. Atualize os dois para a mesma versão.",
+            env!("CARGO_PKG_VERSION")
+        ),
+        None => "O outro computador usa uma versão diferente do TableX. Atualize os dois para a mesma versão.".to_string(),
+    }
+}
+
 impl Session {
     pub fn new(local: PeerInfo, policy: Policy) -> Self {
         let mut s = Self {
@@ -245,6 +257,16 @@ impl Session {
         }
     }
 
+    /// A control message from the remote failed to decode. Before any Hello
+    /// was accepted this means the other side runs a different release.
+    pub fn on_malformed(&mut self) -> Vec<Action> {
+        if self.remote.is_none() {
+            vec![Action::ShowError(version_mismatch_text(None))]
+        } else {
+            vec![]
+        }
+    }
+
     /// Handles a control message from the remote peer. `choose_streams`
     /// builds stream parameters for an accepted control request (from the
     /// capture/codec capabilities of this machine).
@@ -261,12 +283,9 @@ impl Session {
         match msg {
             Control::Hello(info) => {
                 if info.version != tablex_proto::PROTOCOL_VERSION {
-                    let reason = format!(
-                        "incompatible protocol version {} (local {})",
-                        info.version,
-                        tablex_proto::PROTOCOL_VERSION
-                    );
-                    return vec![Action::ShowError(reason)];
+                    return vec![Action::ShowError(version_mismatch_text(Some(
+                        &info.app_version,
+                    )))];
                 }
                 self.remote = Some(info);
                 vec![]
@@ -388,6 +407,7 @@ mod tests {
                 scale: 1.0,
                 virtual_display: false,
             }],
+            app_version: "9.9.9".into(),
         }
     }
 
@@ -602,9 +622,34 @@ mod tests {
         let mut a = Session::new(info("a", Os::Windows), open());
         let mut old = info("b", Os::MacOs);
         old.version = 0;
+        old.app_version = "0.1.0".into();
         let actions = a.on_message(Control::Hello(old), streams);
-        assert!(matches!(actions[..], [Action::ShowError(_)]));
+        let [Action::ShowError(text)] = &actions[..] else {
+            panic!("expected one ShowError, got {actions:?}");
+        };
+        assert!(text.contains("Atualize os dois"), "{text}");
+        assert!(
+            text.contains("0.1.0") && text.contains(env!("CARGO_PKG_VERSION")),
+            "{text}"
+        );
         assert!(a.remote.is_none());
+    }
+
+    /// A Hello from an older release may not even decode: the user still
+    /// gets the "update both" message.
+    #[test]
+    fn undecodable_hello_asks_to_update() {
+        let mut a = Session::new(info("a", Os::Windows), open());
+        let actions = a.on_malformed();
+        let [Action::ShowError(text)] = &actions[..] else {
+            panic!("expected one ShowError, got {actions:?}");
+        };
+        assert!(text.contains("versão diferente"), "{text}");
+        assert!(text.contains("Atualize os dois"), "{text}");
+        // Once the remote has introduced itself, a bad message is no
+        // version problem.
+        a.on_message(Control::Hello(info("b", Os::MacOs)), streams);
+        assert_eq!(a.on_malformed(), vec![]);
     }
 
     /// "Use my monitors as extra screens" reaches the sharer's stream
@@ -652,10 +697,11 @@ mod tests {
         assert_eq!(mac.sharing, Sharing::Idle);
         let mut old = info("win", Os::Windows);
         old.version = PROTOCOL_VERSION + 1;
-        assert!(matches!(
-            mac.on_message(Control::Hello(old), streams)[..],
-            [Action::ShowError(_)]
-        ));
+        let shown = mac.on_message(Control::Hello(old), streams);
+        let [Action::ShowError(text)] = &shown[..] else {
+            panic!("expected one ShowError, got {shown:?}");
+        };
+        assert!(text.contains("Atualize os dois"), "{text}");
         assert_eq!(mac.on_message(req, streams), vec![]);
     }
 

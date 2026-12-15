@@ -137,6 +137,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         os: Os::current(),
         allow_control: true,
         displays: vec![],
+        app_version: env!("CARGO_PKG_VERSION").into(),
     });
     let (tx_link, rx_link) = rt.block_on(async {
         let a = Peer::bind("127.0.0.1:0".parse().unwrap(), &Identity::generate()?)?;

@@ -12,7 +12,7 @@ pub mod video;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes incompatibly.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Default UDP port a peer listens on.
 pub const DEFAULT_PORT: u16 = 47_300;
@@ -103,6 +103,8 @@ pub struct PeerInfo {
     /// Whether this peer currently accepts being controlled.
     pub allow_control: bool,
     pub displays: Vec<DisplayInfo>,
+    /// App release (`CARGO_PKG_VERSION`), shown when the two sides differ.
+    pub app_version: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +317,7 @@ mod tests {
                     scale: 2.0,
                     virtual_display: false,
                 }],
+                app_version: "0.2.0".into(),
             }),
             Control::RequestControl {
                 displays: vec![1],

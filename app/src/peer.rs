@@ -171,6 +171,7 @@ pub fn spawn(
             .ok()
             .and_then(|c| c.displays().ok())
             .unwrap_or_default(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let ctx = Ctx {
         notify: Notifier {
@@ -540,7 +541,15 @@ async fn run(
                 }
                 Err(e) => {
                     tracing::info!("link closed: {e}");
+                    // A control message that does not decode before the Hello
+                    // is a peer on another release: say so.
+                    let shown = if matches!(e, NetError::Proto(_)) {
+                        st.session.on_malformed()
+                    } else {
+                        vec![]
+                    };
                     st.reset(&ctx);
+                    apply(shown, &mut st, &ctx).await;
                     services(&mut st, &ctx);
                     ctx.notify.send(Event::DismissRequest);
                     ctx.notify.send(Event::Disconnected);
@@ -889,6 +898,15 @@ async fn handle_message(msg: Control, st: &mut State, ctx: &Ctx) {
             let mut clock = st.clock.lock().unwrap();
             clock.on_pong(t0, t1, t2, now_us());
             *ctx.rtt_us.lock().unwrap() = clock.rtt_us();
+            return;
+        }
+        Control::RequestControl { .. } if st.viewing.is_some() || st.pending_view.is_some() => {
+            // One direction at a time: we are already watching this peer.
+            let reason = RejectReason::Other(
+                "Este computador está controlando o seu agora. Encerre essa sessão para inverter."
+                    .into(),
+            );
+            send(st, ctx, Control::Reject { reason }).await;
             return;
         }
         Control::RequestKeyframe { display_id } => {

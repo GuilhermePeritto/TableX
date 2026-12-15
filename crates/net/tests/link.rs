@@ -11,6 +11,7 @@ fn hello(name: &str, os: Os) -> Control {
         os,
         allow_control: true,
         displays: vec![],
+        app_version: "test".into(),
     })
 }
 
