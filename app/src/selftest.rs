@@ -90,7 +90,7 @@ pub trait Probe: Send {
 
 /// Every probe, in the order they run. Later tasks add theirs here.
 pub fn probes() -> Vec<Box<dyn Probe>> {
-    vec![Box::new(Monitors)]
+    vec![Box::new(Monitors), Box::new(Video)]
 }
 
 pub fn run(prompt: &dyn Prompt, progress: impl Fn(usize, usize)) -> Report {
@@ -183,6 +183,274 @@ fn describe_monitors(list: &[tablex_render::Monitor]) -> (Status, String) {
         })
         .collect();
     (Status::Ok, items.join("; "))
+}
+
+// -------------------------------------------------------------------- video
+
+/// Frames each encoder gets (about one second of video).
+const VIDEO_FRAMES: usize = 60;
+/// Encode budget of a hardware encoder (p95).
+const ENCODE_BUDGET_MS: f32 = 4.0;
+/// Captured images kept per screen and cycled through while encoding
+/// (holding more would stall the capturer's buffer pool).
+const HELD_FRAMES: usize = 8;
+
+#[derive(Clone, Debug)]
+struct Timing {
+    first_ms: f32,
+    p50_ms: f32,
+    p95_ms: f32,
+}
+
+#[derive(Clone, Debug)]
+struct EncoderRun {
+    name: String,
+    hardware: bool,
+    outcome: Result<Timing, String>,
+}
+
+/// One screen's stream settings and a few of its captured images.
+struct Screen {
+    params: tablex_proto::StreamParams,
+    frames: Vec<tablex_capture::GpuFrame>,
+}
+
+/// Opens every encoder candidate on every screen, as a session would, and
+/// times [`VIDEO_FRAMES`] frames; then two hardware encoders at once.
+struct Video;
+
+impl Probe for Video {
+    fn name(&self) -> &'static str {
+        "Vídeo"
+    }
+
+    fn run(&mut self, _ui: &dyn Prompt) -> Check {
+        let codec = tablex_codec::supported_codecs()[0];
+        let (screens, source) = match crate::media::capture_source()
+            .ok()
+            .and_then(|mut c| grab_screens(&mut *c, codec))
+        {
+            Some(screens) => (screens, "tela real"),
+            None => match tablex_capture::test_pattern()
+                .and_then(|mut c| grab_screens(&mut *c, codec))
+            {
+                Some(screens) => (screens, "padrão de teste (sem acesso à tela)"),
+                None => {
+                    return Check {
+                        name: self.name(),
+                        status: Status::Falhou,
+                        detail: "não foi possível capturar a tela nem o padrão de teste".into(),
+                    };
+                }
+            },
+        };
+        let mut runs = Vec::new();
+        let mut parts = vec![format!("{codec:?}, fonte: {source}")];
+        for (i, screen) in screens.iter().enumerate() {
+            let p = &screen.params;
+            let mut items = Vec::new();
+            for candidate in tablex_codec::encoder_candidates(p) {
+                let run = EncoderRun {
+                    name: candidate.name.clone(),
+                    hardware: candidate.hardware,
+                    outcome: time_encoder(&candidate, p, &screen.frames),
+                };
+                items.push(describe_run(&run));
+                runs.push(run);
+            }
+            if items.is_empty() {
+                items.push("nenhum codificador".into());
+            }
+            parts.push(format!(
+                "Monitor {} ({}x{} {} fps): {}",
+                i + 1,
+                p.width,
+                p.height,
+                p.fps,
+                items.join("; ")
+            ));
+        }
+        let pair = encode_pair(&screens);
+        if let Some(pair) = &pair {
+            parts.push(match pair {
+                Ok(()) => "dois de hardware ao mesmo tempo: ok".into(),
+                Err(e) => format!("dois de hardware ao mesmo tempo: falhou: {e}"),
+            });
+        }
+        Check {
+            name: self.name(),
+            status: video_status(&runs, &pair),
+            detail: parts.join(". "),
+        }
+    }
+}
+
+/// A few frames of every screen of `capturer`; `None` when it gives none
+/// (e.g. no screen-recording permission).
+fn grab_screens(
+    capturer: &mut dyn tablex_capture::ScreenCapturer,
+    codec: tablex_proto::VideoCodec,
+) -> Option<Vec<Screen>> {
+    use std::time::{Duration, Instant};
+    let displays = capturer.displays().ok()?;
+    let mut screens = Vec::new();
+    for d in displays {
+        let quality = crate::settings::Quality::Auto;
+        let params = tablex_proto::StreamParams {
+            display_id: d.id,
+            codec,
+            width: d.width & !1,
+            height: d.height & !1,
+            fps: (d.refresh_hz.round() as u32).clamp(30, 120),
+            bitrate_kbps: quality.bitrate_kbps(),
+            local_monitor: None,
+            area: None,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(HELD_FRAMES);
+        capturer
+            .start(
+                &params,
+                Box::new(move |f| {
+                    let _ = tx.try_send(f);
+                }),
+            )
+            .ok()?;
+        let mut frames = Vec::new();
+        // A static screen delivers one frame: wait for it, then take what
+        // else comes in a short while.
+        if let Ok(f) = rx.recv_timeout(Duration::from_secs(2)) {
+            frames.push(f);
+            let until = Instant::now() + Duration::from_millis(300);
+            while frames.len() < HELD_FRAMES {
+                let left = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left) {
+                    Ok(f) => frames.push(f),
+                    Err(_) => break,
+                }
+            }
+        }
+        capturer.stop();
+        if frames.is_empty() {
+            return None;
+        }
+        screens.push(Screen { params, frames });
+    }
+    (!screens.is_empty()).then_some(screens)
+}
+
+/// Encodes [`VIDEO_FRAMES`] frames paced at the stream's fps.
+fn encode_frames(
+    encoder: &mut dyn tablex_codec::Encoder,
+    params: &tablex_proto::StreamParams,
+    frames: &[tablex_capture::GpuFrame],
+) -> Result<Timing, String> {
+    use std::time::{Duration, Instant};
+    let interval = Duration::from_secs_f64(1.0 / params.fps.max(1) as f64);
+    let start = Instant::now();
+    let mut first_ms = None;
+    let mut times = Vec::with_capacity(VIDEO_FRAMES);
+    for i in 0..VIDEO_FRAMES {
+        let mut frame = frames[i % frames.len()].clone();
+        frame.capture_us = tablex_proto::clock::now_us();
+        let t = Instant::now();
+        let out = encoder
+            .encode(frame, i == 0)
+            .map_err(|e| format!("quadro {}: {e}", i + 1))?;
+        let took = t.elapsed();
+        if first_ms.is_none() && !out.is_empty() {
+            first_ms = Some(start.elapsed().as_secs_f32() * 1000.0);
+        }
+        if i > 0 {
+            times.push(took.as_secs_f32() * 1000.0);
+        }
+        std::thread::sleep(interval.saturating_sub(took));
+    }
+    let first_ms = first_ms.ok_or("nenhum quadro codificado")?;
+    times.sort_by(f32::total_cmp);
+    Ok(Timing {
+        first_ms,
+        p50_ms: percentile(&times, 0.5),
+        p95_ms: percentile(&times, 0.95),
+    })
+}
+
+fn time_encoder(
+    candidate: &tablex_codec::EncoderCandidate,
+    params: &tablex_proto::StreamParams,
+    frames: &[tablex_capture::GpuFrame],
+) -> Result<Timing, String> {
+    let mut encoder =
+        tablex_codec::open_candidate(candidate, params).map_err(|e| format!("não abriu: {e}"))?;
+    encode_frames(&mut *encoder, params, frames)
+}
+
+/// Two hardware encoders encoding at the same time, on two threads (one per
+/// screen, like a session with two screens). `None` without hardware.
+fn encode_pair(screens: &[Screen]) -> Option<Result<(), String>> {
+    let a = screens.first()?;
+    let b = screens.get(1).unwrap_or(a);
+    let first_hardware = |s: &Screen| {
+        tablex_codec::encoder_candidates(&s.params)
+            .into_iter()
+            .find(|c| c.hardware)
+    };
+    let (ca, cb) = (first_hardware(a)?, first_hardware(b)?);
+    let open = |c: &tablex_codec::EncoderCandidate, s: &Screen| {
+        tablex_codec::open_candidate(c, &s.params).map_err(|e| format!("não abriu: {e}"))
+    };
+    let result = (|| {
+        let mut ea = open(&ca, a)?;
+        let mut eb = open(&cb, b)?;
+        // Frames are Send, not Sync: the other thread gets its own handles.
+        let (params_b, frames_b) = (b.params.clone(), b.frames.clone());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(move || encode_frames(&mut *eb, &params_b, &frames_b));
+            let here = encode_frames(&mut *ea, &a.params, &a.frames);
+            let there = other
+                .join()
+                .unwrap_or_else(|_| Err("o teste travou".into()));
+            here.and(there).map(|_| ())
+        })
+    })();
+    Some(result)
+}
+
+/// `Ok` when some hardware encoder works within budget (and two can run at
+/// once), `Aviso` when only a slower path works, `Falhou` when none does.
+fn video_status(runs: &[EncoderRun], pair: &Option<Result<(), String>>) -> Status {
+    let fast_hardware = runs.iter().any(|r| {
+        r.hardware
+            && r.outcome
+                .as_ref()
+                .is_ok_and(|t| t.p95_ms <= ENCODE_BUDGET_MS)
+    });
+    let pair_ok = !matches!(pair, Some(Err(_)));
+    if fast_hardware && pair_ok {
+        Status::Ok
+    } else if runs.iter().any(|r| r.outcome.is_ok()) {
+        Status::Aviso
+    } else {
+        Status::Falhou
+    }
+}
+
+fn describe_run(run: &EncoderRun) -> String {
+    let kind = if run.hardware { "hardware" } else { "software" };
+    match &run.outcome {
+        Ok(t) => format!(
+            "{} ({kind}): primeiro quadro {:.1} ms, p50 {:.1} ms, p95 {:.1} ms",
+            run.name, t.first_ms, t.p50_ms, t.p95_ms
+        ),
+        Err(e) => format!("{} ({kind}): falhou: {e}", run.name),
+    }
+}
+
+/// `p` quantile of ascending `sorted` values (0 when empty).
+fn percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    sorted[((sorted.len() - 1) as f32 * p) as usize]
 }
 
 // ------------------------------------------------------------------- header
@@ -415,6 +683,68 @@ mod tests {
             "Monitor 1: 2560x1440, escala 2.00, 60 Hz, energia ligado, principal; Monitor 2: 2560x1440, escala 2.00, 60 Hz, energia ligado"
         );
         assert_eq!(describe_monitors(&[]).0, Status::Falhou);
+    }
+
+    fn encoder_run(hardware: bool, outcome: Result<f32, &str>) -> EncoderRun {
+        EncoderRun {
+            name: if hardware { "hw" } else { "sw" }.into(),
+            hardware,
+            outcome: outcome
+                .map(|p95| Timing {
+                    first_ms: 20.0,
+                    p50_ms: p95 / 2.0,
+                    p95_ms: p95,
+                })
+                .map_err(str::to_string),
+        }
+    }
+
+    #[test]
+    fn video_status_prefers_fast_hardware() {
+        let fast_hw = encoder_run(true, Ok(3.0));
+        let slow_hw = encoder_run(true, Ok(9.0));
+        let broken_hw = encoder_run(true, Err("stopped requesting input"));
+        let sw = encoder_run(false, Ok(12.0));
+        let broken_sw = encoder_run(false, Err("x"));
+        let ok_pair = Some(Ok(()));
+        let ok = |runs: &[&EncoderRun]| {
+            video_status(
+                &runs.iter().map(|r| (*r).clone()).collect::<Vec<_>>(),
+                &ok_pair,
+            )
+        };
+        assert_eq!(ok(&[&fast_hw, &sw]), Status::Ok);
+        assert_eq!(ok(&[&broken_hw, &sw]), Status::Aviso);
+        assert_eq!(ok(&[&slow_hw]), Status::Aviso);
+        assert_eq!(ok(&[&broken_hw, &broken_sw]), Status::Falhou);
+        assert_eq!(video_status(&[], &None), Status::Falhou);
+        // Both screens failing together was the real failure: a pair that
+        // does not work means a session falls back to software.
+        assert_eq!(
+            video_status(std::slice::from_ref(&fast_hw), &Some(Err("x".into()))),
+            Status::Aviso
+        );
+        assert_eq!(video_status(&[fast_hw], &None), Status::Ok);
+    }
+
+    #[test]
+    fn describe_run_shows_timings_or_error() {
+        assert_eq!(
+            describe_run(&encoder_run(true, Ok(3.0))),
+            "hw (hardware): primeiro quadro 20.0 ms, p50 1.5 ms, p95 3.0 ms"
+        );
+        assert_eq!(
+            describe_run(&encoder_run(false, Err("não abriu"))),
+            "sw (software): falhou: não abriu"
+        );
+    }
+
+    #[test]
+    fn percentile_of_samples() {
+        let v: Vec<f32> = (1..=100).map(|x| x as f32).collect();
+        assert_eq!(percentile(&v, 0.5), 50.0);
+        assert_eq!(percentile(&v, 0.95), 95.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
     }
 
     #[test]

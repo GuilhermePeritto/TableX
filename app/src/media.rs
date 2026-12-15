@@ -137,6 +137,16 @@ impl Sharing {
             threads: vec![],
             keyframe: HashMap::new(),
         };
+        // Every display may fall back to software: tell the user once.
+        let told = Arc::new(AtomicBool::new(false));
+        let software_notice: Arc<dyn Fn(Control) + Send + Sync> = {
+            let control = control.clone();
+            Arc::new(move |c| {
+                if !told.swap(true, Ordering::Relaxed) {
+                    control(c);
+                }
+            })
+        };
         for (index, params) in streams.iter().enumerate() {
             let force_key = Arc::new(AtomicBool::new(true));
             sharing
@@ -148,12 +158,14 @@ impl Sharing {
             let params_enc = params.clone();
             let out = out.clone();
             let on_error = on_error.clone();
+            let notice = software_notice.clone();
             let stop = stop.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("tablex-encode-{index}"))
                 .spawn(move || {
+                    let encoders = encoder_slots(&params_enc);
                     if let Err(e) =
-                        encode_loop(index as u8, &params_enc, rx, &out, force_key, &stop)
+                        encode_loop(index as u8, encoders, rx, &out, force_key, &stop, &*notice)
                     {
                         if !out.is_closed() {
                             tracing::error!(
@@ -328,15 +340,104 @@ pub fn drop_blocking<T: Send + 'static>(value: T) -> tokio::task::JoinHandle<()>
     tokio::task::spawn_blocking(move || drop(value))
 }
 
+/// Where encoded video goes: the session's datagrams (a collector in tests).
+trait VideoOut {
+    fn send(&self, datagram: bytes::Bytes) -> anyhow::Result<()>;
+    /// The connection ended (normal end of a session, not an error).
+    fn is_closed(&self) -> bool;
+    /// Bytes not yet allowed on the wire (see [`DatagramHandle::backlog`]).
+    fn backlog(&self) -> usize;
+}
+
+impl VideoOut for DatagramHandle {
+    fn send(&self, datagram: bytes::Bytes) -> anyhow::Result<()> {
+        Ok(DatagramHandle::send(self, datagram)?)
+    }
+    fn is_closed(&self) -> bool {
+        DatagramHandle::is_closed(self)
+    }
+    fn backlog(&self) -> usize {
+        DatagramHandle::backlog(self)
+    }
+}
+
+type OpenEncoder =
+    Box<dyn FnMut() -> Result<Box<dyn tablex_codec::Encoder>, tablex_codec::CodecError>>;
+
+/// One encoder the loop may use, best first (see [`encoder_slots`]).
+struct EncoderSlot {
+    name: String,
+    hardware: bool,
+    open: OpenEncoder,
+}
+
+const SOFTWARE_NOTICE: &str = "Vídeo em modo alternativo (software): pode perder fluidez";
+
+/// This machine's encoders for `params`, in the order the codec crate gives
+/// them (hardware of the desktop's GPU first, then software).
+fn encoder_slots(params: &StreamParams) -> Vec<EncoderSlot> {
+    tablex_codec::encoder_candidates(params)
+        .into_iter()
+        .map(|candidate| {
+            let params = params.clone();
+            EncoderSlot {
+                name: candidate.name.clone(),
+                hardware: candidate.hardware,
+                open: Box::new(move || tablex_codec::open_candidate(&candidate, &params)),
+            }
+        })
+        .collect()
+}
+
+/// Opens the next encoder that works, starting at `*next`. Falling back
+/// from hardware to software is told to the user once.
+fn open_next(
+    encoders: &mut [EncoderSlot],
+    next: &mut usize,
+    mut last_err: Option<anyhow::Error>,
+    control: &dyn Fn(Control),
+    told_software: &mut bool,
+) -> anyhow::Result<(Box<dyn tablex_codec::Encoder>, usize)> {
+    while *next < encoders.len() {
+        let i = *next;
+        *next += 1;
+        match (encoders[i].open)() {
+            Ok(encoder) => {
+                let fell_back = encoders[..i].iter().any(|e| e.hardware);
+                if !encoders[i].hardware && fell_back && !*told_software {
+                    *told_software = true;
+                    control(Control::Notice {
+                        text: SOFTWARE_NOTICE.into(),
+                    });
+                }
+                return Ok((encoder, i));
+            }
+            Err(e) => {
+                tracing::warn!("encoder {} did not open: {e}", encoders[i].name);
+                last_err = Some(e.into());
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no video encoder on this computer")))
+}
+
+/// Encodes captured frames and sends them as FEC-protected datagrams. An
+/// encoder that fails mid-session is replaced by the next one in `encoders`
+/// (its first frame is a keyframe, so the viewer recovers by itself); only
+/// running out of encoders ends the loop with an error.
 fn encode_loop(
     stream_id: u8,
-    params: &StreamParams,
+    mut encoders: Vec<EncoderSlot>,
     frames: mpsc::Receiver<GpuFrame>,
-    out: &DatagramHandle,
+    out: &dyn VideoOut,
     force_key: Arc<AtomicBool>,
     stop: &AtomicBool,
+    control: &dyn Fn(Control),
 ) -> anyhow::Result<()> {
-    let mut encoder = tablex_codec::encoder(params)?;
+    let mut next = 0;
+    let mut told_software = false;
+    let (mut encoder, mut current) =
+        open_next(&mut encoders, &mut next, None, control, &mut told_software)?;
     let mut sharder = Sharder::new(DATAGRAM, FEC_PERCENT);
     // Start from the clock (ms), not 0: datagrams of a previous session still
     // in flight carry lower ids and are discarded as old by the viewer.
@@ -371,7 +472,30 @@ fn encode_loop(
             continue;
         }
         let key = force_key.swap(false, Ordering::Relaxed);
-        for encoded in encoder.encode(frame, key)? {
+        let encoded = match encoder.encode(frame, key) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                let failed = encoders[current].name.clone();
+                let following = encoders
+                    .get(next)
+                    .map_or("nenhum", |e| e.name.as_str())
+                    .to_string();
+                tracing::warn!("encoder {failed} falhou: {e}; trocando para {following}");
+                drop(encoder);
+                (encoder, current) = open_next(
+                    &mut encoders,
+                    &mut next,
+                    Some(e.into()),
+                    control,
+                    &mut told_software,
+                )?;
+                // The new encoder knows nothing of the old references; a
+                // static screen gets it from `last` right away.
+                force_key.store(true, Ordering::Relaxed);
+                continue;
+            }
+        };
+        for encoded in encoded {
             let meta = FrameMeta {
                 stream_id,
                 flags: if encoded.keyframe { flags::KEYFRAME } else { 0 },
@@ -384,7 +508,7 @@ fn encode_loop(
                     if out.is_closed() {
                         return Ok(()); // session ended
                     }
-                    return Err(e.into());
+                    return Err(e);
                 }
             }
         }
@@ -632,5 +756,162 @@ impl Drop for Viewing {
         for t in self.decoders.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tablex_capture::NativeSurface;
+    use tablex_codec::{CodecError, EncodedFrame, Encoder};
+
+    /// Collects what the encode loop sends instead of a network connection.
+    #[derive(Default)]
+    struct Collector(Mutex<Vec<bytes::Bytes>>);
+
+    impl VideoOut for Collector {
+        fn send(&self, d: bytes::Bytes) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(d);
+            Ok(())
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn backlog(&self) -> usize {
+            0
+        }
+    }
+
+    /// Encodes every frame to a small access unit; fails on call `fail_on`.
+    struct FakeEncoder {
+        calls: u32,
+        fail_on: Option<u32>,
+    }
+
+    impl Encoder for FakeEncoder {
+        fn encode(
+            &mut self,
+            frame: GpuFrame,
+            force_keyframe: bool,
+        ) -> Result<Vec<EncodedFrame>, CodecError> {
+            self.calls += 1;
+            if Some(self.calls) == self.fail_on {
+                return Err(CodecError::Os(
+                    "encoder/decoder stopped requesting input".into(),
+                ));
+            }
+            Ok(vec![EncodedFrame {
+                data: vec![7; 100],
+                keyframe: force_keyframe,
+                capture_us: frame.capture_us,
+            }])
+        }
+        fn set_bitrate(&mut self, _: u32) {}
+    }
+
+    fn slot(name: &str, hardware: bool, fail_on: Option<u32>) -> EncoderSlot {
+        EncoderSlot {
+            name: name.into(),
+            hardware,
+            open: Box::new(move || {
+                Ok(Box::new(FakeEncoder { calls: 0, fail_on }) as Box<dyn Encoder>)
+            }),
+        }
+    }
+
+    fn frame(capture_us: u64) -> GpuFrame {
+        GpuFrame {
+            display_id: 0,
+            width: 16,
+            height: 16,
+            capture_us,
+            native: NativeSurface::Nv12(vec![]),
+        }
+    }
+
+    /// Runs the loop over `count` queued frames; returns the frames the
+    /// viewer would reassemble as (capture time, keyframe), the notices and
+    /// the loop's result.
+    fn run(
+        encoders: Vec<EncoderSlot>,
+        count: u64,
+    ) -> (Vec<(u64, bool)>, Vec<String>, anyhow::Result<()>) {
+        let (tx, rx) = mpsc::sync_channel(count as usize);
+        for t in 1..=count {
+            tx.send(frame(t)).unwrap();
+        }
+        drop(tx);
+        let out = Collector::default();
+        let notices = Mutex::new(Vec::new());
+        let result = encode_loop(
+            0,
+            encoders,
+            rx,
+            &out,
+            Arc::new(AtomicBool::new(true)),
+            &AtomicBool::new(false),
+            &|c| {
+                if let Control::Notice { text } = c {
+                    notices.lock().unwrap().push(text);
+                }
+            },
+        );
+        let mut reasm = Reassembler::default();
+        let frames = out
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|d| reasm.push(d))
+            .filter_map(|o| match o {
+                Output::Frame(f) => Some((f.capture_us, f.keyframe)),
+                Output::Lost { .. } => None,
+            })
+            .collect();
+        (frames, notices.into_inner().unwrap(), result)
+    }
+
+    #[test]
+    fn encoder_failure_switches_to_next() {
+        let (frames, notices, result) = run(
+            vec![
+                slot("falso-hw", true, Some(2)),
+                slot("falso-sw", false, None),
+            ],
+            4,
+        );
+        result.unwrap();
+        // Frame 2 died with the first encoder; frame 3 is the new one's
+        // first output and must be a keyframe so the viewer recovers.
+        assert_eq!(frames, [(1, true), (3, true), (4, false)]);
+        assert_eq!(
+            notices,
+            ["Vídeo em modo alternativo (software): pode perder fluidez"]
+        );
+    }
+
+    #[test]
+    fn hardware_fallback_needs_no_notice_and_last_failure_is_an_error() {
+        let (frames, notices, result) = run(
+            vec![slot("hw-1", true, Some(1)), slot("hw-2", true, Some(2))],
+            3,
+        );
+        assert_eq!(frames, [(2, true)]);
+        assert!(notices.is_empty(), "{notices:?}");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("stopped requesting input"), "{err}");
+    }
+
+    #[test]
+    fn encoder_that_does_not_open_is_skipped() {
+        let broken = EncoderSlot {
+            name: "quebrado".into(),
+            hardware: true,
+            open: Box::new(|| Err(CodecError::Os("no device".into()))),
+        };
+        let (frames, notices, result) = run(vec![broken, slot("sw", false, None)], 2);
+        result.unwrap();
+        assert_eq!(frames, [(1, true), (2, false)]);
+        assert_eq!(notices.len(), 1);
     }
 }

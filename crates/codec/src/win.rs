@@ -20,13 +20,18 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
-use windows::core::{GUID, IUnknown, Interface};
+use windows::core::{GUID, IUnknown, Interface, PWSTR};
 
 use super::*;
 
 fn os(e: windows::core::Error) -> CodecError {
     CodecError::Os(e.to_string())
 }
+
+/// How long the first input request may take: hardware encoders (NVENC)
+/// set up their session on the first frame, which can take well over the
+/// per-frame wait.
+const FIRST_INPUT_WAIT: Duration = Duration::from_secs(1);
 
 /// COM (MTA) for the calling thread + Media Foundation, once per process.
 fn startup() -> Result<(), CodecError> {
@@ -142,6 +147,50 @@ fn hardware_encoders(codec: VideoCodec) -> Vec<IMFActivate> {
         .collect()
 }
 
+/// The MFT's display name ("NVIDIA H.264 Encoder MFT").
+fn friendly_name(a: &IMFActivate) -> String {
+    unsafe {
+        let mut name = PWSTR::null();
+        let mut len = 0u32;
+        if a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name, &mut len)
+            .is_ok()
+            && !name.is_null()
+        {
+            let text = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as *const _));
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    "unnamed MFT".into()
+}
+
+/// An encoder MFT not yet activated. MF objects are free-threaded (MTA).
+#[derive(Clone)]
+pub(crate) struct Activate(IMFActivate);
+
+unsafe impl Send for Activate {}
+unsafe impl Sync for Activate {}
+
+/// Hardware encoders of the desktop's GPU first, then software ones.
+pub fn encoder_candidates(codec: VideoCodec) -> Vec<EncoderCandidate> {
+    if let Err(e) = startup() {
+        eprintln!("[tablex-codec] Media Foundation unavailable: {e}");
+        return Vec::new();
+    }
+    let hardware = hardware_encoders(codec).into_iter().map(|a| (a, true));
+    let software = software_encoders(codec).into_iter().map(|a| (a, false));
+    hardware
+        .chain(software)
+        .map(|(a, hardware)| EncoderCandidate {
+            name: friendly_name(&a),
+            hardware,
+            inner: CandidateInner::Mft(Activate(a)),
+        })
+        .collect()
+}
+
 fn software_encoders(codec: VideoCodec) -> Vec<IMFActivate> {
     enum_mfts(
         MFT_CATEGORY_VIDEO_ENCODER,
@@ -186,6 +235,10 @@ pub fn supported_codecs() -> Vec<VideoCodec> {
 /// One transform, sync or async, driven as "push one sample, get what's ready".
 struct Mft {
     transform: IMFTransform,
+    /// Friendly name, for error messages.
+    name: String,
+    /// No input sent yet: the first request may take [`FIRST_INPUT_WAIT`].
+    first_input: bool,
     /// Present for asynchronous (hardware) MFTs.
     events: Option<IMFMediaEventGenerator>,
     /// Input requests received but not yet served.
@@ -214,6 +267,8 @@ impl Mft {
             }
             Ok(Self {
                 transform,
+                name: friendly_name(activate),
+                first_input: true,
                 events,
                 need_input: 0,
                 pending_out: 0,
@@ -245,6 +300,11 @@ impl Mft {
                 .map_err(os)?;
             Ok(true)
         }
+    }
+
+    /// An error of this MFT, with its name.
+    fn err(&self, e: impl std::fmt::Display) -> CodecError {
+        CodecError::Os(format!("{}: {e}", self.name))
     }
 
     fn codec_api(&self) -> Option<ICodecAPI> {
@@ -343,11 +403,8 @@ impl Mft {
             }
         } else if kind == MEError.0 as u32 {
             let status = unsafe { ev.GetStatus()? };
-            return Err(if status.is_err() {
-                status.into()
-            } else {
-                E_FAIL.into()
-            });
+            let code = if status.is_err() { status } else { E_FAIL };
+            return Err(windows::core::Error::new(code, "MFT sent MEError"));
         }
         Ok(true)
     }
@@ -364,8 +421,9 @@ impl Mft {
 
     /// Feeds `sample` and returns every output that is ready, in order, as
     /// soon as the output for this input is out. Never blocks longer than
-    /// `max_wait`; a late output is returned by the next call (it is never
-    /// lost and the pipeline does not stay a frame behind).
+    /// `max_wait` (the first call: [`FIRST_INPUT_WAIT`]); a late output is
+    /// returned by the next call (it is never lost and the pipeline does not
+    /// stay a frame behind).
     fn process(
         &mut self,
         sample: &IMFSample,
@@ -384,7 +442,14 @@ impl Mft {
             return Ok(outs);
         }
 
-        let deadline = Instant::now() + max_wait;
+        // The first frame's longer wait also covers its output: a slow
+        // start must not make the MFT look like it holds frames back.
+        let wait = if self.first_input {
+            max_wait.max(FIRST_INPUT_WAIT)
+        } else {
+            max_wait
+        };
+        let deadline = Instant::now() + wait;
         let mut spins = 0;
         // Collect whatever is already pending (including late outputs).
         while self.poll_event(&mut outs)? {}
@@ -394,13 +459,22 @@ impl Mft {
                 if Instant::now() >= deadline {
                     return Err(windows::core::Error::new(
                         E_FAIL,
-                        "encoder/decoder stopped requesting input",
+                        format!(
+                            "no METransformNeedInput within {} ms{} (encoder/decoder stopped requesting input)",
+                            wait.as_millis(),
+                            if self.first_input {
+                                " of the first frame"
+                            } else {
+                                ""
+                            },
+                        ),
                     ));
                 }
                 Self::backoff(&mut spins);
             }
         }
         unsafe { self.transform.ProcessInput(0, sample, 0)? };
+        self.first_input = false;
         self.need_input -= 1;
         self.pending_out += 1;
         // Wait for the output of this input, unless this MFT has shown it
@@ -466,28 +540,17 @@ pub struct MediaFoundationEncoder {
 unsafe impl Send for MediaFoundationEncoder {}
 
 impl MediaFoundationEncoder {
-    pub fn new(params: &StreamParams) -> Result<Self, CodecError> {
+    /// Opens one candidate from [`encoder_candidates`]; errors carry `name`.
+    pub(crate) fn open_named(
+        activate: &Activate,
+        name: &str,
+        params: &StreamParams,
+    ) -> Result<Self, CodecError> {
         startup()?;
-        let mut last_err = CodecError::NoHardware(params.codec);
-        for activate in hardware_encoders(params.codec) {
-            match Self::open(&activate, params) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => last_err = e,
-            }
-        }
-        // Software fallback works, but costs CPU and several ms per frame:
-        // make it visible in the logs.
-        eprintln!(
-            "[tablex-codec] no usable hardware {:?} encoder ({last_err}); using software, latency will be higher",
-            params.codec
-        );
-        for activate in software_encoders(params.codec) {
-            match Self::open(&activate, params) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        Self::open(&activate.0, params).map_err(|e| match e {
+            CodecError::Os(e) => CodecError::Os(format!("{name}: {e}")),
+            e => e,
+        })
     }
 
     fn open(activate: &IMFActivate, params: &StreamParams) -> Result<Self, CodecError> {
@@ -586,7 +649,7 @@ impl Encoder for MediaFoundationEncoder {
             let outputs = self
                 .mft
                 .process(&sample, Duration::from_millis(50))
-                .map_err(os)?;
+                .map_err(|e| self.mft.err(e))?;
             let mut frames = Vec::with_capacity(outputs.len());
             for out in outputs {
                 let keyframe = out.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) == 1;
@@ -691,7 +754,7 @@ impl Decoder for MediaFoundationDecoder {
             let Some(out) = self
                 .mft
                 .process(&sample, Duration::from_millis(30))
-                .map_err(os)?
+                .map_err(|e| self.mft.err(e))?
                 .pop()
             else {
                 return Ok(None);
