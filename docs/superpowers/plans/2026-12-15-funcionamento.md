@@ -442,7 +442,6 @@ driver HAL; `osascript … with administrator privileges` para instalar.
 - Create: `crates/audio/src/mic.rs`: `pub struct MicCapture`, com `start(on_chunk)` e `stop()`. Usa o cpal no
   dispositivo de entrada padrão; é o mesmo `PcmChunk` e passa pelo `Framer` com saída mono.
 - Modify: `crates/audio/src/play.rs`:
-  - `pub fn start_on(device_name: &str) -> Result<Player, AudioError>` (procura pelo nome entre as saídas);
   - o alvo do buffer passa a ser parâmetro: `start_with(device, target_ms)`. Para o microfone, alvo de 15 ms e
     máximo de 40 ms.
 - Modify: `app/src/media.rs`:
