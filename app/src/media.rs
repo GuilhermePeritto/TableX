@@ -94,6 +94,13 @@ impl Stats {
         }
     }
 
+    /// Frames decoded but not shown (a newer one was ready): they arrived,
+    /// so they count against the loss ratio.
+    fn superseded(&self, n: usize) {
+        let now = std::time::Instant::now();
+        self.0.lock().unwrap().window.superseded(n, now);
+    }
+
     /// Adds a presented frame's timing; logs a spike (at most once a second).
     fn timing(&self, t: FrameTiming) {
         let now = std::time::Instant::now();
@@ -1014,7 +1021,9 @@ impl Viewing {
                             // decode all of it (references), show only the newest.
                             let mut batch = vec![first];
                             batch.extend(rx.try_iter());
+                            let dequeued_us = now_us();
                             let mut newest = None;
+                            let mut decoded = 0;
                             for item in batch {
                                 let (data, keyframe, capture_us, encode_us, arrived_us) = match item
                                 {
@@ -1037,6 +1046,7 @@ impl Viewing {
                                 waiting_key = false;
                                 match decoder.decode(&data, capture_us) {
                                     Ok(Some(frame)) => {
+                                        decoded += 1;
                                         newest = Some(Newest {
                                             frame,
                                             capture_us,
@@ -1057,6 +1067,9 @@ impl Viewing {
                             let Some(n) = newest else {
                                 continue;
                             };
+                            if decoded > 1 {
+                                stats.superseded(decoded - 1);
+                            }
                             controls.take_dirty();
                             if let Err(e) = presenter.present(n.frame) {
                                 tracing::warn!("present: {e}");
@@ -1076,7 +1089,8 @@ impl Viewing {
                                         .arrived_us
                                         .saturating_sub(local_capture)
                                         .saturating_sub(n.encode_us),
-                                    decode_us: n.decoded_us.saturating_sub(n.arrived_us),
+                                    queue_us: dequeued_us.saturating_sub(n.arrived_us),
+                                    decode_us: n.decoded_us.saturating_sub(dequeued_us),
                                     present_us: presented_us.saturating_sub(n.decoded_us),
                                     lost: false,
                                 });

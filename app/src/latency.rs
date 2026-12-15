@@ -10,6 +10,9 @@ pub const SPIKE_US: u64 = 16_000;
 const SPAN: Duration = Duration::from_secs(2);
 /// Lost frames above this share of the window degrade the connection.
 const MAX_LOSS: f64 = 0.02;
+/// Fewer frames than this in the window (a mostly static screen) say
+/// nothing about the connection.
+const MIN_FRAMES: usize = 30;
 
 /// The parts of one frame's capture → display time, in microseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,7 +21,10 @@ pub struct FrameTiming {
     pub encode_us: u64,
     /// Sent → last shard arrived (with the synced clock).
     pub network_us: u64,
-    /// Arrived → decoded (includes waiting for the decoder).
+    /// Arrived → taken by the decoder thread: waiting while it was blocked in
+    /// the previous present (the screen's back-pressure, counted as `Tela`).
+    pub queue_us: u64,
+    /// Taken → decoded.
     pub decode_us: u64,
     /// Decoded → presented.
     pub present_us: u64,
@@ -28,7 +34,7 @@ pub struct FrameTiming {
 
 impl FrameTiming {
     pub fn total_us(&self) -> u64 {
-        self.encode_us + self.network_us + self.decode_us + self.present_us
+        self.encode_us + self.network_us + self.queue_us + self.decode_us + self.present_us
     }
 
     /// The part that took the longest.
@@ -37,7 +43,7 @@ impl FrameTiming {
             (self.network_us, Cause::Rede),
             (self.encode_us, Cause::Codificador),
             (self.decode_us, Cause::Decodificador),
-            (self.present_us, Cause::Tela),
+            (self.present_us + self.queue_us, Cause::Tela),
         ]
         .into_iter()
         .fold(
@@ -73,28 +79,37 @@ impl std::fmt::Display for Cause {
 pub fn spike_line(t: &FrameTiming, total_us: u64, cause: Cause) -> String {
     let ms = |us: u64| us as f64 / 1000.0;
     format!(
-        "pico de {:.1} ms: rede {:.1} cod {:.1} decod {:.1} tela {:.1} → causa provável {cause}",
+        "pico de {:.1} ms: rede {:.1} cod {:.1} decod {:.1} tela {:.1} fila {:.1} → causa provável {cause}",
         ms(total_us),
         ms(t.network_us),
         ms(t.encode_us),
         ms(t.decode_us),
         ms(t.present_us),
+        ms(t.queue_us),
     )
 }
 
 /// The frames of the last 2 s.
 #[derive(Default)]
 pub struct Window {
-    frames: VecDeque<(Instant, FrameTiming)>,
+    /// `None`: a frame decoded but not shown (a newer one was ready); it only
+    /// counts in the loss ratio.
+    frames: VecDeque<(Instant, Option<FrameTiming>)>,
 }
 
 impl Window {
     /// Adds a frame. `Some((total, cause))` when it was a spike (> 16 ms).
     pub fn push(&mut self, t: FrameTiming, now: Instant) -> Option<(u64, Cause)> {
         self.expire(now);
-        self.frames.push_back((now, t));
+        self.frames.push_back((now, Some(t)));
         let total = t.total_us();
         (!t.lost && total > SPIKE_US).then(|| (total, t.cause()))
+    }
+
+    /// Adds `n` frames that arrived and were decoded but not shown.
+    pub fn superseded(&mut self, n: usize, now: Instant) {
+        self.expire(now);
+        self.frames.extend(std::iter::repeat_n((now, None), n));
     }
 
     /// Forgets frames older than 2 s (also with no new frames arriving).
@@ -108,21 +123,18 @@ impl Window {
         }
     }
 
-    /// p95 above 16 ms, or more than 2 % of the frames lost.
+    /// p95 above 16 ms, or more than 2 % of the frames lost (judged only with
+    /// at least 30 frames in the window).
     pub fn degraded(&self) -> bool {
-        if self.frames.is_empty() {
+        if self.frames.len() < MIN_FRAMES {
             return false;
         }
-        let lost = self.frames.iter().filter(|(_, t)| t.lost).count();
+        let shown = || self.frames.iter().filter_map(|(_, t)| *t);
+        let lost = shown().filter(|t| t.lost).count();
         if lost as f64 / self.frames.len() as f64 > MAX_LOSS {
             return true;
         }
-        let mut totals: Vec<u64> = self
-            .frames
-            .iter()
-            .filter(|(_, t)| !t.lost)
-            .map(|(_, t)| t.total_us())
-            .collect();
+        let mut totals: Vec<u64> = shown().filter(|t| !t.lost).map(|t| t.total_us()).collect();
         if totals.is_empty() {
             return false;
         }
@@ -182,6 +194,7 @@ mod tests {
     const LOST: FrameTiming = FrameTiming {
         encode_us: 0,
         network_us: 0,
+        queue_us: 0,
         decode_us: 0,
         present_us: 0,
         lost: true,
@@ -250,7 +263,7 @@ mod tests {
     fn degraded_on_slow_p95() {
         let mut w = Window::default();
         let start = Instant::now();
-        for i in 0..20u64 {
+        for i in 0..40u64 {
             w.push(timing(18_000, 1_000, 1_000), start + ms(i * 16));
         }
         assert!(w.degraded());
@@ -260,11 +273,13 @@ mod tests {
     fn window_forgets_after_2s() {
         let mut w = Window::default();
         let start = Instant::now();
-        for i in 0..20u64 {
+        for i in 0..40u64 {
             w.push(timing(30_000, 0, 0), start + ms(i * 10));
         }
         assert!(w.degraded());
-        w.push(timing(5_000, 0, 0), start + ms(2_500));
+        for i in 0..40u64 {
+            w.push(timing(5_000, 0, 0), start + ms(2_500 + i * 10));
+        }
         assert!(!w.degraded());
         w.expire(start + ms(5_000));
         assert!(w.frames.is_empty());
@@ -294,7 +309,51 @@ mod tests {
         let t = timing(20_000, 2_000, 1_000);
         assert_eq!(
             spike_line(&t, 23_000, Cause::Rede),
-            "pico de 23.0 ms: rede 20.0 cod 0.0 decod 2.0 tela 1.0 → causa provável rede"
+            "pico de 23.0 ms: rede 20.0 cod 0.0 decod 2.0 tela 1.0 fila 0.0 → causa provável rede"
         );
+    }
+
+    #[test]
+    fn queue_wait_counts_as_screen() {
+        // Waiting behind the previous present() is the screen's back-pressure.
+        let mut w = Window::default();
+        let t = FrameTiming {
+            queue_us: 9_000,
+            ..timing(1_000, 5_000, 4_000)
+        };
+        assert_eq!(w.push(t, Instant::now()), Some((19_000, Cause::Tela)));
+        assert!(spike_line(&t, 19_000, Cause::Tela).contains("decod 5.0 tela 4.0 fila 9.0"));
+    }
+
+    #[test]
+    fn few_frames_not_judged() {
+        // A mostly static screen: one lost and one slow frame are not a degraded link.
+        let mut w = Window::default();
+        let start = Instant::now();
+        for i in 0..10u64 {
+            let t = match i {
+                3 => LOST,
+                6 => timing(40_000, 0, 0),
+                _ => timing(5_000, 1_000, 1_000),
+            };
+            w.push(t, start + ms(i * 100));
+        }
+        assert!(!w.degraded());
+    }
+
+    #[test]
+    fn superseded_frames_count_against_loss() {
+        // 2 lost of 42 is 4.8 %; with the 60 frames decoded but not shown
+        // (a backed-up decoder) it is 2 of 102, under 2 %.
+        let mut w = Window::default();
+        let start = Instant::now();
+        for i in 0..40u64 {
+            w.push(timing(5_000, 1_000, 1_000), start + ms(i * 10));
+        }
+        w.push(LOST, start + ms(400));
+        w.push(LOST, start + ms(410));
+        assert!(w.degraded());
+        w.superseded(60, start + ms(420));
+        assert!(!w.degraded());
     }
 }
