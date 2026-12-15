@@ -337,10 +337,11 @@ type Dropped = (&'static str, String);
 /// ScreenCaptureKit delivers float32, usually one buffer per channel
 /// (non-interleaved); anything else is dropped with the reason.
 unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Result<(Vec<f32>, u32), Dropped> {
-    let asbd = unsafe { sample.format_description() }
-        .map(|desc| unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&desc) })
-        .filter(|p| !p.is_null())
-        .map(|p| unsafe { *p });
+    // Copied while the format description is alive (the pointer is into it).
+    let asbd = unsafe { sample.format_description() }.and_then(|desc| {
+        let p = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&desc) };
+        (!p.is_null()).then(|| unsafe { *p })
+    });
     let Some(asbd) = asbd else {
         return Err(("format", "buffer sem descrição de formato de áudio".into()));
     };

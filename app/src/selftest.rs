@@ -378,6 +378,17 @@ fn play_test_sounds(player: Option<&tablex_audio::Player>) {
     }
 }
 
+/// Puts the sound back (`mute::end`) when dropped.
+struct Unmute(PathBuf);
+
+impl Drop for Unmute {
+    fn drop(&mut self) {
+        if let Err(e) = tablex_audio::mute::end(&self.0) {
+            tracing::warn!("self-test: could not restore the sound: {e}");
+        }
+    }
+}
+
 /// The system capture used in sessions (ScreenCaptureKit on the Mac, WASAPI
 /// loopback on Windows) must hear what this computer plays; on the Mac also
 /// while muted for a Windows controller.
@@ -448,11 +459,9 @@ impl Probe for SystemSound {
             Some(file) => tablex_audio::mute::begin(&file)
                 .map_err(|e| e.to_string())
                 .map(|()| {
-                    let h = listen();
-                    if let Err(e) = tablex_audio::mute::end(&file) {
-                        tracing::warn!("self-test: could not restore the sound: {e}");
-                    }
-                    h
+                    // Restores even if listening panics.
+                    let _unmute = Unmute(file);
+                    listen()
                 }),
         });
         capture.stop();

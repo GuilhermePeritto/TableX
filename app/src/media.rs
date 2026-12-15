@@ -131,6 +131,7 @@ impl Sharing {
         control: Arc<dyn Fn(Control) + Send + Sync>,
         share_audio: Arc<AtomicBool>,
         summary: Option<Arc<SessionSummary>>,
+        on_audio_stalled: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut sharing = Sharing {
@@ -194,6 +195,7 @@ impl Sharing {
             share_audio,
             &control,
             summary,
+            on_audio_stalled,
             stop.clone(),
             &mut sharing.threads,
         );
@@ -220,6 +222,11 @@ impl Sharing {
                 })?,
         );
         Ok(sharing)
+    }
+
+    /// The system sound capture is running (it may fail alone, with a notice).
+    pub fn audio_started(&self) -> bool {
+        self.audio.is_some()
     }
 
     pub fn request_keyframe(&self, display_id: u32) {
@@ -254,12 +261,14 @@ const AUDIO_REPORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Sends this machine's sound (while `share` is on) as 5 ms PCM datagrams.
 /// Failure only costs the sound: the controller is told why. Adds to
 /// `threads` one that logs what was captured and sent every [`AUDIO_REPORT`]
-/// (even when nothing arrives) and ends with `stop`.
+/// (even when nothing arrives) and ends with `stop`; `on_stalled` is called
+/// once if a whole report window passes without any captured sound.
 fn start_audio(
     out: DatagramHandle,
     share: Arc<AtomicBool>,
     control: &Arc<dyn Fn(Control) + Send + Sync>,
     summary: Option<Arc<SessionSummary>>,
+    on_stalled: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
     threads: &mut Vec<JoinHandle<()>>,
 ) -> Option<Box<dyn tablex_audio::SystemAudioCapture>> {
@@ -329,6 +338,7 @@ fn start_audio(
                     control(Control::Notice {
                         text: "O som do Mac não está chegando ao TableX".into(),
                     });
+                    on_stalled();
                 }
             }
         });

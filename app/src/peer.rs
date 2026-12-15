@@ -54,6 +54,8 @@ pub enum Command {
     AttachViewers(Vec<(Box<dyn Presenter>, Arc<ViewControls>)>),
     /// Internal: a control message produced off the network task.
     SendControl(Control),
+    /// Internal: the shared sound capture delivers nothing.
+    AudioStalled,
     /// Internal: a media pipeline died (`viewing`: the receiving side).
     MediaError {
         viewing: bool,
@@ -373,6 +375,14 @@ struct State {
     summary: Option<Arc<SessionSummary>>,
     /// This Mac's speakers were muted for a Windows controller (restore at end).
     muted: bool,
+    /// The sound capture of the current sharing session delivers nothing.
+    audio_stalled: bool,
+}
+
+/// Mute this Mac's speakers only while a Windows controller is actually
+/// getting its sound: otherwise the meeting would be silent on both sides.
+fn should_mute(remote_os: Option<Os>, audio_flowing: bool, share: bool) -> bool {
+    remote_os == Some(Os::Windows) && audio_flowing && share
 }
 
 /// Where the Mac's sound is saved while a Windows PC controls it.
@@ -396,16 +406,24 @@ impl State {
         }
     }
 
-    /// Sharing to a Windows controller: the person listens on the PC's
-    /// headset, so this Mac's speakers go quiet (saved first, see
-    /// [`tablex_audio::mute`]). Failing only leaves the sound on.
-    fn begin_mute(&mut self) {
-        let windows = self
-            .session
-            .remote
-            .as_ref()
-            .is_some_and(|r| r.os == Os::Windows);
-        if !cfg!(target_os = "macos") || !windows || self.muted {
+    /// Sharing to a Windows controller that gets this Mac's sound: the
+    /// person listens on the PC's headset, so this Mac's speakers go quiet
+    /// (saved first, see [`tablex_audio::mute`]); back on as soon as the
+    /// sound stops going over. Failing only leaves the sound on.
+    fn update_mute(&mut self) {
+        let flowing =
+            self.sharing.as_ref().is_some_and(|s| s.audio_started()) && !self.audio_stalled;
+        let want = cfg!(target_os = "macos")
+            && should_mute(
+                self.session.remote.as_ref().map(|r| r.os),
+                flowing,
+                self.audio_share.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        if !want {
+            self.end_mute();
+            return;
+        }
+        if self.muted {
             return;
         }
         let Some(file) = mute_file() else { return };
@@ -555,6 +573,7 @@ async fn run(
         virtuals: Default::default(),
         summary: None,
         muted: false,
+        audio_stalled: false,
     };
     let mut ping = tokio::time::interval(Duration::from_millis(500));
 
@@ -855,6 +874,12 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                 .store(share, std::sync::atomic::Ordering::Relaxed);
             st.audio_play
                 .store(play, std::sync::atomic::Ordering::Relaxed);
+            st.update_mute();
+            vec![]
+        }
+        Command::AudioStalled => {
+            st.audio_stalled = true;
+            st.update_mute();
             vec![]
         }
         Command::Shutdown(done) => {
@@ -1101,14 +1126,27 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                 });
                 let share_audio = st.audio_share.clone();
                 let summary = st.summary.clone();
+                let commands = ctx.commands.clone();
+                let on_audio_stalled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = commands.send(Command::AudioStalled);
+                });
+                st.audio_stalled = false;
                 match tokio::task::spawn_blocking(move || {
-                    Sharing::start(&s2, out, on_error, control, share_audio, summary)
+                    Sharing::start(
+                        &s2,
+                        out,
+                        on_error,
+                        control,
+                        share_audio,
+                        summary,
+                        on_audio_stalled,
+                    )
                 })
                 .await
                 {
                     Ok(Ok(s)) => {
                         st.sharing = Some(s);
-                        st.begin_mute();
+                        st.update_mute();
                         if st.session.policy.allow_control {
                             match Injection::start() {
                                 Ok(i) => st.injection = Some(i),
@@ -1161,5 +1199,22 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
             Action::Rejected(reason) => ctx.notify.send(Event::Rejected(reason)),
             Action::ShowError(e) => ctx.notify.send(Event::Error(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutes_only_while_a_windows_controller_gets_the_sound() {
+        assert!(should_mute(Some(Os::Windows), true, true));
+        // Capture did not start, or stopped delivering: sound stays on here.
+        assert!(!should_mute(Some(Os::Windows), false, true));
+        // Sound sharing turned off.
+        assert!(!should_mute(Some(Os::Windows), true, false));
+        // A Mac controller, or no remote known.
+        assert!(!should_mute(Some(Os::MacOs), true, true));
+        assert!(!should_mute(None, true, true));
     }
 }
