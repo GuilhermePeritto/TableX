@@ -16,7 +16,7 @@ use crate::media::Snapshot;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
-pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(786.0, 52.0);
+pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(830.0, 52.0);
 pub const AUDIO: egui::Vec2 = egui::Vec2::new(210.0, 50.0);
 pub const ZOOM: egui::Vec2 = egui::Vec2::new(250.0, 50.0);
 
@@ -93,6 +93,7 @@ fn separator(ui: &mut Ui) {
 }
 
 /// What the toolbar shows.
+#[derive(Clone)]
 pub struct ToolbarState {
     pub since: Instant,
     pub stats: Snapshot,
@@ -108,6 +109,8 @@ pub struct ToolbarState {
     pub only_one_monitor: bool,
     /// This computer's microphone goes to the remote (a Mac): `Some(muted)`.
     pub mic: Option<bool>,
+    /// The video has been slow or losing frames for a while.
+    pub degraded: bool,
 }
 
 #[derive(Default)]
@@ -155,23 +158,24 @@ pub fn toolbar_ui(
     out.dragging = grip_resp.dragged();
     let waiting = s.stats.fps == 0.0 && s.stats.p50_ms == 0.0;
     let (dot, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-    widgets::status_dot(
-        ui.painter(),
-        dot.center(),
-        if waiting { theme::YELLOW } else { theme::GREEN },
-    );
-    ui.label(
-        RichText::new(if waiting {
-            "Conectando…"
-        } else {
-            "Conexão ativa"
-        })
-        .font(theme::medium(14.5)),
-    )
-    .on_hover_text(format!(
+    let (color, label) = if waiting {
+        (theme::YELLOW, "Conectando…")
+    } else if s.degraded {
+        (theme::YELLOW, "Conexão instável")
+    } else {
+        (theme::GREEN, "Conexão ativa")
+    };
+    widgets::status_dot(ui.painter(), dot.center(), color);
+    let details = format!(
         "{} · {:.0} fps · {:.1} Mbit/s · RTT {} · perdidos {}",
         s.remote_name, s.stats.fps, s.stats.mbps, s.rtt, s.stats.lost
-    ));
+    );
+    ui.label(RichText::new(label).font(theme::medium(14.5)))
+        .on_hover_text(if s.degraded && !waiting {
+            format!("A imagem está chegando com atraso ou falhas.\n{details}")
+        } else {
+            details
+        });
     separator(ui);
     ui.label(RichText::new(format_duration(s.since.elapsed())).font(theme::medium(14.5)));
     ui.label(
@@ -453,9 +457,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
 
     let controls = bottom_viewer.controls.clone();
+    let stats = app.peer.stats.snapshot();
     let state = ToolbarState {
         since,
-        stats: app.peer.stats.snapshot(),
+        stats,
+        degraded: stats.degraded,
         remote_name: app
             .remote
             .as_ref()

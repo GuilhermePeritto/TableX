@@ -5,6 +5,7 @@
 
 mod bench;
 mod control;
+mod latency;
 mod media;
 mod peer;
 mod permissions;

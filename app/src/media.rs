@@ -20,6 +20,7 @@ use tablex_proto::video::flags;
 use tablex_proto::{Control, StreamParams};
 use tablex_render::{Presenter, ViewControls};
 
+use crate::latency::{self, FrameTiming, Hysteresis, Window};
 use crate::summary::SessionSummary;
 
 /// Datagram payload size (fits a 1500-byte Ethernet MTU with QUIC overhead).
@@ -45,6 +46,10 @@ struct StatsInner {
     latency: VecDeque<u32>,
     frames: VecDeque<(u64, usize)>, // (presented at, bytes)
     lost: u64,
+    /// Where the time of the last 2 s of frames went.
+    window: Window,
+    indicator: Hysteresis,
+    last_spike_log: Option<std::time::Instant>,
 }
 
 /// Viewer-side statistics, shown in the UI.
@@ -58,6 +63,8 @@ pub struct Snapshot {
     pub fps: f32,
     pub mbps: f32,
     pub lost: u64,
+    /// The connection is degraded (with hysteresis, for the toolbar).
+    pub degraded: bool,
 }
 
 impl Stats {
@@ -75,7 +82,32 @@ impl Stats {
     }
 
     fn lost(&self, n: u32) {
-        self.0.lock().unwrap().lost += n as u64;
+        let now = std::time::Instant::now();
+        let mut s = self.0.lock().unwrap();
+        s.lost += n as u64;
+        let lost = FrameTiming {
+            lost: true,
+            ..Default::default()
+        };
+        for _ in 0..n.min(1000) {
+            s.window.push(lost, now);
+        }
+    }
+
+    /// Adds a presented frame's timing; logs a spike (at most once a second).
+    fn timing(&self, t: FrameTiming) {
+        let now = std::time::Instant::now();
+        let mut s = self.0.lock().unwrap();
+        let Some((total, cause)) = s.window.push(t, now) else {
+            return;
+        };
+        if s.last_spike_log
+            .is_none_or(|l| now.duration_since(l) >= std::time::Duration::from_secs(1))
+        {
+            s.last_spike_log = Some(now);
+            drop(s);
+            tracing::info!("{}", latency::spike_line(&t, total, cause));
+        }
     }
 
     pub fn reset(&self) {
@@ -83,7 +115,11 @@ impl Stats {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        let instant = std::time::Instant::now();
+        s.window.expire(instant);
+        let raw = s.window.degraded();
+        let degraded = s.indicator.update(raw, instant);
         let mut v: Vec<u32> = s.latency.iter().copied().collect();
         v.sort_unstable();
         let pct = |p: f32| {
@@ -102,6 +138,7 @@ impl Stats {
             fps: recent.len() as f32,
             mbps: recent.iter().map(|(_, b)| *b as f32).sum::<f32>() * 8.0 / 1e6,
             lost: s.lost,
+            degraded,
         }
     }
 }
@@ -726,6 +763,12 @@ fn open_next(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no video encoder on this computer")))
 }
 
+/// Capture → sent on this computer (capture delivery and encoding), in the
+/// header's units of 10 µs, saturated.
+fn encode_10us(capture_us: u64, now_us: u64) -> u16 {
+    (now_us.saturating_sub(capture_us) / 10).min(u16::MAX as u64) as u16
+}
+
 /// Encodes captured frames and sends them as FEC-protected datagrams. An
 /// encoder that fails mid-session is replaced by the next one in `encoders`
 /// (its first frame is a keyframe, so the viewer recovers by itself); only
@@ -806,6 +849,7 @@ fn encode_loop(
                 flags: if encoded.keyframe { flags::KEYFRAME } else { 0 },
                 frame_id,
                 capture_us: encoded.capture_us,
+                encode_us: encode_10us(encoded.capture_us, now_us()),
             };
             frame_id = frame_id.wrapping_add(1);
             for d in sharder.shard(&meta, &encoded.data) {
@@ -836,9 +880,23 @@ enum Received {
         data: Vec<u8>,
         keyframe: bool,
         capture_us: u64,
+        /// Capture → sent on the sharer, µs.
+        encode_us: u64,
+        /// When its last shard arrived (local clock).
+        arrived_us: u64,
     },
     /// Frames were lost: the reference chain is broken until a keyframe.
     Lost,
+}
+
+/// The frame a decoder will present, with when each step finished.
+struct Newest {
+    frame: tablex_codec::DecodedFrame,
+    capture_us: u64,
+    encode_us: u64,
+    arrived_us: u64,
+    decoded_us: u64,
+    bytes: usize,
 }
 
 /// Asks the sharer for a keyframe, at most once per few RTTs (a keyframe is
@@ -892,7 +950,7 @@ impl Viewing {
             Some((tx, t)) => (Some(tx), Some(t)),
             None => (None, None),
         };
-        let audio = audio_receiver(play_audio, summary);
+        let audio = audio_receiver(play_audio, summary.clone());
         stats.reset();
         let stop = Arc::new(AtomicBool::new(false));
         let request_keyframe: Arc<dyn Fn(Control) + Send + Sync> = Arc::new(request_keyframe);
@@ -914,6 +972,7 @@ impl Viewing {
             kf.request();
             requesters.push(kf.clone());
             let (clock, stats, stop) = (clock.clone(), stats.clone(), stop.clone());
+            let summary = summary.clone();
             let on_error = on_error.clone();
             decoders.push(
                 std::thread::Builder::new()
@@ -957,7 +1016,8 @@ impl Viewing {
                             batch.extend(rx.try_iter());
                             let mut newest = None;
                             for item in batch {
-                                let (data, keyframe, capture_us) = match item {
+                                let (data, keyframe, capture_us, encode_us, arrived_us) = match item
+                                {
                                     Received::Lost => {
                                         waiting_key = true;
                                         continue;
@@ -966,7 +1026,9 @@ impl Viewing {
                                         data,
                                         keyframe,
                                         capture_us,
-                                    } => (data, keyframe, capture_us),
+                                        encode_us,
+                                        arrived_us,
+                                    } => (data, keyframe, capture_us, encode_us, arrived_us),
                                 };
                                 if waiting_key && !keyframe {
                                     kf.request();
@@ -975,7 +1037,14 @@ impl Viewing {
                                 waiting_key = false;
                                 match decoder.decode(&data, capture_us) {
                                     Ok(Some(frame)) => {
-                                        newest = Some((frame, capture_us, data.len()))
+                                        newest = Some(Newest {
+                                            frame,
+                                            capture_us,
+                                            encode_us,
+                                            arrived_us,
+                                            decoded_us: now_us(),
+                                            bytes: data.len(),
+                                        })
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
@@ -985,18 +1054,35 @@ impl Viewing {
                                     }
                                 }
                             }
-                            let Some((frame, capture_us, bytes)) = newest else {
+                            let Some(n) = newest else {
                                 continue;
                             };
                             controls.take_dirty();
-                            if let Err(e) = presenter.present(frame) {
+                            if let Err(e) = presenter.present(n.frame) {
                                 tracing::warn!("present: {e}");
                             }
+                            let presented_us = now_us();
                             // Latency is only meaningful once the clocks are synced.
-                            let clock = clock.lock().unwrap();
-                            if clock.rtt_us().is_some() {
-                                let local_capture = clock.to_local(capture_us);
-                                stats.record(now_us().saturating_sub(local_capture), bytes);
+                            let local_capture = {
+                                let clock = clock.lock().unwrap();
+                                clock.rtt_us().map(|_| clock.to_local(n.capture_us))
+                            };
+                            if let Some(local_capture) = local_capture {
+                                let total = presented_us.saturating_sub(local_capture);
+                                stats.record(total, n.bytes);
+                                stats.timing(FrameTiming {
+                                    encode_us: n.encode_us,
+                                    network_us: n
+                                        .arrived_us
+                                        .saturating_sub(local_capture)
+                                        .saturating_sub(n.encode_us),
+                                    decode_us: n.decoded_us.saturating_sub(n.arrived_us),
+                                    present_us: presented_us.saturating_sub(n.decoded_us),
+                                    lost: false,
+                                });
+                                if let Some(s) = &summary {
+                                    s.latency(total);
+                                }
                             }
                         }
                     })?,
@@ -1009,6 +1095,9 @@ impl Viewing {
             let mut reasm: Vec<Reassembler> = ids.iter().map(|_| Reassembler::default()).collect();
             let lost = |i: usize, frames: u32, senders: &[mpsc::Sender<Received>]| {
                 stats.lost(frames);
+                if let Some(s) = &summary {
+                    s.frames_lost.fetch_add(frames as u64, Ordering::Relaxed);
+                }
                 let _ = senders[i].send(Received::Lost);
                 requesters[i].request();
             };
@@ -1051,6 +1140,8 @@ impl Viewing {
                                 data: f.data,
                                 keyframe: f.keyframe,
                                 capture_us: f.capture_us,
+                                encode_us: f.encode_us as u64 * 10,
+                                arrived_us: now_us(),
                             });
                         }
                     }
@@ -1093,6 +1184,13 @@ impl Drop for Viewing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_time_in_10us_saturated() {
+        assert_eq!(encode_10us(1_000, 4_567), 356);
+        assert_eq!(encode_10us(5_000, 4_000), 0); // clock went back
+        assert_eq!(encode_10us(0, 10_000_000), u16::MAX);
+    }
 
     #[test]
     fn mic_goes_only_to_a_mac_and_not_while_muted() {

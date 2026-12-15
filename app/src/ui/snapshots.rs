@@ -116,6 +116,7 @@ fn snapshots() {
             fps: 60.0,
             mbps: 12.0,
             lost: 0,
+            degraded: false,
         },
         remote_name: "MacBook".into(),
         rtt: "0.40 ms".into(),
@@ -125,6 +126,18 @@ fn snapshots() {
         monitors: 2,
         only_one_monitor: false,
         mic: Some(false),
+        degraded: false,
+    };
+    let degraded = ToolbarState {
+        stats: Snapshot {
+            p50_ms: 21.4,
+            p95_ms: 38.0,
+            lost: 12,
+            degraded: true,
+            ..state.stats
+        },
+        degraded: true,
+        ..state.clone()
     };
     let mut remote_cursor = true;
     let mut audio = true;
@@ -163,6 +176,27 @@ fn snapshots() {
     h.render()
         .unwrap()
         .save(out_dir().join("2-viewer-overlay.png"))
+        .unwrap();
+
+    // Toolbar with the "Conexão instável" indicator.
+    let mut remote_cursor = true;
+    let mut ready = false;
+    let mut h = Harness::builder()
+        .with_accessibility_check(false)
+        .with_size(overlay::TOOLBAR)
+        .with_pixels_per_point(2.0)
+        .build_ui(move |ui| {
+            if !ready {
+                theme::setup(ui.ctx());
+                ready = true;
+            }
+            let r = ui.max_rect();
+            overlay::toolbar_ui(ui, r, &degraded, &mut remote_cursor);
+        });
+    h.run_steps(4);
+    h.render()
+        .unwrap()
+        .save(out_dir().join("2b-toolbar-instavel.png"))
         .unwrap();
 
     // Badge shown on the shared machine.

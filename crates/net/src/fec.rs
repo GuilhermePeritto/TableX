@@ -36,6 +36,8 @@ pub struct FrameMeta {
     pub flags: u8,
     pub frame_id: u32,
     pub capture_us: u64,
+    /// Capture → sent on the sender, in units of 10 µs (saturated).
+    pub encode_us: u16,
 }
 
 impl Sharder {
@@ -98,6 +100,7 @@ impl Sharder {
                     block_count: block_count as u8,
                     frame_len: frame.len() as u32,
                     capture_us: meta.capture_us,
+                    encode_us: meta.encode_us,
                 };
                 let mut buf = BytesMut::with_capacity(HEADER_LEN + payload.len());
                 let mut h = [0u8; HEADER_LEN];
@@ -133,6 +136,8 @@ pub struct Frame {
     pub frame_id: u32,
     pub keyframe: bool,
     pub capture_us: u64,
+    /// Capture → sent on the sender, in units of 10 µs.
+    pub encode_us: u16,
     pub data: Vec<u8>,
 }
 
@@ -274,6 +279,7 @@ impl Reassembler {
             frame_id: h.frame_id,
             keyframe: h.is_keyframe(),
             capture_us: h.capture_us,
+            encode_us: h.encode_us,
             data,
         }));
         out
@@ -327,6 +333,7 @@ mod tests {
             flags: if key { flags::KEYFRAME } else { 0 },
             frame_id: id,
             capture_us: 99,
+            encode_us: 123,
         }
     }
 
@@ -357,6 +364,7 @@ mod tests {
             assert_eq!(got.len(), 1, "frame {id}");
             assert_eq!(got[0].data, data);
             assert_eq!(got[0].keyframe, id == 0);
+            assert_eq!((got[0].capture_us, got[0].encode_us), (99, 123));
         }
         assert_eq!(r.pending(), 0);
     }

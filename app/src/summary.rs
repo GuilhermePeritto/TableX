@@ -6,8 +6,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// A latency sample above this (in microseconds) counts as a spike.
-const SPIKE_US: u64 = 16_000;
+use crate::latency::SPIKE_US;
+
+/// Latency histogram: 0.1 ms buckets up to 1 s (longer samples land in the
+/// last one), so a meeting of any length keeps a fixed amount of memory.
+const BUCKET_US: u64 = 100;
+const BUCKETS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -42,7 +46,9 @@ pub struct SessionSummary {
     pub mic_sent: AtomicU64,
     pub mic_received: AtomicU64,
     pub frames_lost: AtomicU64,
+    /// Sample count per [`BUCKET_US`] bucket.
     latencies_us: Mutex<Vec<u64>>,
+    spikes: AtomicU64,
 }
 
 impl SessionSummary {
@@ -57,28 +63,35 @@ impl SessionSummary {
             mic_sent: AtomicU64::new(0),
             mic_received: AtomicU64::new(0),
             frames_lost: AtomicU64::new(0),
-            latencies_us: Mutex::new(Vec::new()),
+            latencies_us: Mutex::new(vec![0; BUCKETS]),
+            spikes: AtomicU64::new(0),
         }
     }
 
-    /// Records one latency sample in microseconds.
-    #[allow(dead_code)] // wired up by the media tasks that follow
+    /// Records one latency sample (capture → display) in microseconds.
     pub fn latency(&self, us: u64) {
-        self.latencies_us.lock().unwrap().push(us);
+        let bucket = ((us / BUCKET_US) as usize).min(BUCKETS - 1);
+        self.latencies_us.lock().unwrap()[bucket] += 1;
+        if us > SPIKE_US {
+            self.spikes.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn finish(&self) -> String {
-        let mut samples = self.latencies_us.lock().unwrap().clone();
-        samples.sort_unstable();
-        let pct = |p: usize| {
-            if samples.is_empty() {
-                0.0
-            } else {
-                let i = (samples.len() * p / 100).min(samples.len() - 1);
-                samples[i] as f64 / 1000.0
-            }
+        let buckets = self.latencies_us.lock().unwrap().clone();
+        let count: u64 = buckets.iter().sum();
+        // The bucket holding the sample at rank count·p/100 (sorted order).
+        let pct = |p: u64| {
+            let rank = (count * p / 100).min(count.saturating_sub(1));
+            let mut seen = 0;
+            buckets
+                .iter()
+                .position(|&c| {
+                    seen += c;
+                    seen > rank
+                })
+                .map_or(0.0, |b| (b as u64 * BUCKET_US) as f64 / 1000.0)
         };
-        let spikes = samples.iter().filter(|&&s| s > SPIKE_US).count();
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
             "sessão: {} {}s; latência p50 {:.1} ms p95 {:.1} ms; picos {}; quadros perdidos {}; \
@@ -87,7 +100,7 @@ impl SessionSummary {
             self.started.elapsed().as_secs(),
             pct(50),
             pct(95),
-            spikes,
+            n(&self.spikes),
             n(&self.frames_lost),
             n(&self.keys_sent),
             n(&self.keys_received),
@@ -128,5 +141,19 @@ mod tests {
         assert!(line.contains("teclas env/rec 3/0"), "{line}");
         assert!(line.contains("p50 7.0 ms"), "{line}");
         assert!(line.contains("picos 1"), "{line}");
+    }
+
+    #[test]
+    fn latency_memory_is_bounded() {
+        let s = SessionSummary::new(Role::Controlling);
+        // An hour at 60 fps, plus one absurd sample.
+        for i in 0..216_000u64 {
+            s.latency(if i % 100 < 94 { 8_000 } else { 40_000 });
+        }
+        s.latency(u64::MAX);
+        let line = s.finish();
+        assert!(line.contains("p50 8.0 ms p95 40.0 ms"), "{line}");
+        assert!(line.contains("picos 12961"), "{line}");
+        assert_eq!(s.latencies_us.lock().unwrap().len(), BUCKETS);
     }
 }

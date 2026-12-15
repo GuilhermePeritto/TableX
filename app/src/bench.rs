@@ -196,6 +196,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                     flags: if encoded.keyframe { flags::KEYFRAME } else { 0 },
                     frame_id,
                     capture_us: captured,
+                    encode_us: 0,
                 };
                 frame_id = frame_id.wrapping_add(1);
                 for d in sharder.shard(&meta, &encoded.data) {

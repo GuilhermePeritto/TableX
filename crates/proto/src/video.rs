@@ -6,7 +6,7 @@
 use crate::ProtoError;
 
 /// Header size in bytes.
-pub const HEADER_LEN: usize = 24;
+pub const HEADER_LEN: usize = 26;
 
 pub mod flags {
     pub const KEYFRAME: u8 = 1 << 0;
@@ -28,6 +28,8 @@ pub struct ShardHeader {
     pub frame_len: u32,
     /// Capture timestamp in the sender's clock, microseconds (truncated to 48 bits).
     pub capture_us: u64,
+    /// Capture → sent on the sender, in units of 10 µs (saturated).
+    pub encode_us: u16,
 }
 
 impl ShardHeader {
@@ -42,6 +44,7 @@ impl ShardHeader {
         out[16..22].copy_from_slice(&self.capture_us.to_le_bytes()[..6]);
         out[22] = self.block_index;
         out[23] = self.block_count;
+        out[24..26].copy_from_slice(&self.encode_us.to_le_bytes());
     }
 
     pub fn read(buf: &[u8]) -> Result<Self, ProtoError> {
@@ -63,6 +66,7 @@ impl ShardHeader {
             block_count: buf[23],
             frame_len: u32_at(12),
             capture_us: u64::from_le_bytes(ts),
+            encode_us: u16_at(24),
         })
     }
 
@@ -88,10 +92,12 @@ mod tests {
             block_count: 3,
             frame_len: 51_234,
             capture_us: 0x0000_ABCD_EF01_2345,
+            encode_us: 0xBEEF,
         };
         let mut buf = [0u8; HEADER_LEN];
         h.write(&mut buf);
         assert_eq!(ShardHeader::read(&buf).unwrap(), h);
         assert!(ShardHeader::read(&buf[..10]).is_err());
+        assert!(ShardHeader::read(&buf[..HEADER_LEN - 1]).is_err());
     }
 }
