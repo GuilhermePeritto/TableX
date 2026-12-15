@@ -127,6 +127,18 @@ pub fn monitor_power(id: &str) -> Power {
     }
 }
 
+/// Maps a DDC/CI power-mode reply (VCP 0xD6) to a [`Power`]: 1 = on,
+/// 2..=5 = standby/suspend/off. A failed call or an unlisted value is
+/// `Unknown`, never `Off`: monitors without DDC/CI must stay usable.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn power_from_vcp(ok: bool, value: u32) -> Power {
+    match (ok, value) {
+        (true, 1) => Power::On,
+        (true, 2..=5) => Power::Off,
+        _ => Power::Unknown,
+    }
+}
+
 /// Identifies a set of monitors: sorted `id:WIDTHxHEIGHT` joined by `|`.
 pub fn fingerprint(monitors: &[Monitor]) -> String {
     let mut parts: Vec<String> = monitors
@@ -364,5 +376,22 @@ mod tests {
         }
         // Zoomed in: the frame's corner is off-screen.
         assert_eq!(from_frame(f, t, 2.0, (0.0, 0.0)), None);
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn vcp_reply_maps_to_power() {
+        assert_eq!(power_from_vcp(false, 4), Power::Unknown);
+        assert_eq!(power_from_vcp(false, 0), Power::Unknown);
+        assert_eq!(power_from_vcp(true, 1), Power::On);
+        for v in 2..=5 {
+            assert_eq!(power_from_vcp(true, v), Power::Off);
+        }
+        assert_eq!(power_from_vcp(true, 0), Power::Unknown);
+        assert_eq!(power_from_vcp(true, 6), Power::Unknown);
     }
 }

@@ -354,13 +354,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     };
     // Poll the cursor even while the toolbars are hidden.
     ctx.request_repaint_after(Duration::from_millis(60));
-    let Some(viewer) = app.viewers.first() else {
+    let Some(first) = app.viewers.first() else {
         return;
     };
-    if !viewer.window.is_active() {
+    let cursor = first.window.cursor().unwrap_or((-1e6, -1e6));
+    // The toolbar hangs from the screen the mouse is on (so the monitor
+    // item always refers to the monitor the user is looking at).
+    let Some(viewer) = app
+        .viewers
+        .iter()
+        .filter(|v| v.window.is_active())
+        .find(|v| v.window.frame().is_some_and(|f| contains(&f, 0.0, cursor)))
+        .or_else(|| app.viewers.iter().find(|v| v.window.is_active()))
+    else {
         app.toolbar_drag = None;
         return; // another app is in front: hide the toolbars
-    }
+    };
     let Some(frame) = viewer.window.frame() else {
         return;
     };
@@ -370,7 +379,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.overlay_fullscreen = fullscreen;
         app.overlay_since = now;
     }
-    let cursor = viewer.window.cursor().unwrap_or((-1e6, -1e6));
 
     // Dragging the toolbar: follow the global cursor (egui's own deltas
     // jitter, since the window moves under the pointer).
@@ -387,13 +395,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // corners of the screen the mouse is on.
     let top = pos2(toolbar_left(&frame, app.settings.toolbar_x), frame.y);
     let top_rect = rect_of(top, TOOLBAR);
-    let bottom_viewer = app
-        .viewers
-        .iter()
-        .filter(|v| v.window.is_active())
-        .find(|v| v.window.frame().is_some_and(|f| contains(&f, 0.0, cursor)))
-        .unwrap_or(viewer);
-    let bframe = bottom_viewer.window.frame().unwrap_or(frame);
+    let bottom_viewer = viewer;
+    let bframe = frame;
     let audio = pos2(bframe.x + EDGE, bframe.y + bframe.h - AUDIO.y - EDGE);
     let zoom = pos2(
         bframe.x + bframe.w - ZOOM.x - EDGE,
@@ -448,7 +451,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .remote_control
             .as_ref()
             .is_some_and(|rc| rc.keys_remote()),
-        monitors: app.local_monitors.len(),
+        monitors: if app.extended_session {
+            app.local_monitors.len()
+        } else {
+            0
+        },
         only_one_monitor: app
             .settings
             .monitor_choice

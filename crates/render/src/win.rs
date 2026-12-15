@@ -628,11 +628,7 @@ pub fn monitor_power(id: &str) -> Power {
                 Some(&mut max),
             ) != 0;
             let _ = DestroyPhysicalMonitors(&physical);
-            return match (ok, current) {
-                (true, 1) => Power::On,
-                (true, 2..=5) => Power::Off,
-                _ => Power::Unknown,
-            };
+            return power_from_vcp(ok, current);
         }
     }
     Power::Unknown

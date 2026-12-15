@@ -168,6 +168,10 @@ pub struct App {
     extend_monitors: Vec<tablex_render::Monitor>,
     /// Connect again to the last target once the current session is over.
     pending_reconnect: bool,
+    /// Screens already worked out for the reconnect (DDC/CI runs once).
+    prepared_screens: Option<Vec<tablex_render::Monitor>>,
+    /// The Mac is showing this computer's monitors as its extra screens.
+    extended_session: bool,
     /// Last remote pointer shape (applied to new viewer windows too).
     cursor_shape: Option<tablex_render::Cursor>,
     /// Viewer toolbars on screen this frame (clicks there stay local).
@@ -261,6 +265,8 @@ impl App {
             local_fingerprint: String::new(),
             extend_monitors: Vec::new(),
             pending_reconnect: false,
+            prepared_screens: None,
+            extended_session: false,
             cursor_shape: None,
             overlay_rects: Vec::new(),
             overlay_fullscreen: false,
@@ -585,7 +591,10 @@ impl App {
         {
             return None;
         }
-        self.extend_monitors = self.screens_to_extend();
+        self.extend_monitors = self
+            .prepared_screens
+            .take()
+            .unwrap_or_else(|| self.screens_to_extend());
         let monitors: Vec<_> = self
             .extend_monitors
             .iter()
@@ -615,7 +624,9 @@ impl App {
             }
         }
         self.settings.save();
-        let count = self.screens_to_extend().len();
+        let screens = self.screens_to_extend();
+        let count = screens.len();
+        self.prepared_screens = Some(screens);
         self.toast(format!(
             "Reconectando com {count} tela{}…",
             if count == 1 { "" } else { "s" }
@@ -649,12 +660,14 @@ impl App {
     }
 
     fn cancel_connect(&mut self) {
+        self.pending_reconnect = false;
         self.send(Command::CancelConnect);
         self.mode = Mode::Idle;
         self.status = None;
     }
 
     fn close_viewers(&mut self) {
+        self.extended_session = false;
         self.remote_control = None;
         self.cursor_shape = None;
         self.kvm_local = false;
@@ -691,6 +704,7 @@ impl App {
                     self.mode = Mode::Controlling {
                         since: Instant::now(),
                     };
+                    self.pending_reconnect = false;
                     self.status = None;
                     self.notice = None;
                     self.show_settings_while_sharing = false;
@@ -699,6 +713,8 @@ impl App {
                         .remote
                         .as_ref()
                         .is_some_and(|r| r.0.os == tablex_proto::Os::MacOs);
+                    self.extended_session =
+                        is_mac && streams.iter().any(|s| s.local_monitor.is_some());
                     if is_mac && streams.iter().all(|s| s.local_monitor.is_none()) {
                         self.notice = Some(
                             "O Mac não conseguiu criar as telas extras; mostrando a tela dele."
@@ -763,6 +779,7 @@ impl App {
                     }
                 }
                 Event::Rejected(reason) => {
+                    self.pending_reconnect = false;
                     if matches!(self.mode, Mode::Connecting) {
                         self.mode = Mode::Idle;
                     }
@@ -780,6 +797,7 @@ impl App {
                     }
                 }
                 Event::Error(e) => {
+                    self.pending_reconnect = false;
                     if matches!(self.mode, Mode::Connecting) {
                         self.mode = Mode::Idle;
                     }

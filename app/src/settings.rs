@@ -84,9 +84,6 @@ pub struct Settings {
     pub toolbar_pinned: bool,
     /// Toolbar position along the top edge, 0 = left, 1 = right.
     pub toolbar_x: f32,
-    /// When controlling a Mac: this machine's monitors become extra screens
-    /// of the Mac (instead of showing the Mac's own screen).
-    pub extend_screens: bool,
     /// Side of the Mac's screen where the extra screens sit.
     pub extend_side: tablex_proto::Side,
     /// Look for new versions automatically (GitHub releases).
@@ -114,7 +111,6 @@ impl Default for Settings {
             start_fullscreen: true,
             toolbar_pinned: false,
             toolbar_x: 0.5,
-            extend_screens: false,
             extend_side: tablex_proto::Side::Left,
             check_updates: true,
             monitor_choice: HashMap::new(),
@@ -214,5 +210,18 @@ impl Settings {
             require_confirmation: self.require_confirmation,
             access_code: self.access_code.clone().filter(|c| !c.is_empty()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_with_removed_fields_still_load() {
+        let s: Settings =
+            serde_json::from_str(r#"{"extend_screens": true, "last_target": "mac"}"#).unwrap();
+        assert_eq!(s.last_target, "mac");
+        assert!(s.monitor_choice.is_empty());
     }
 }
