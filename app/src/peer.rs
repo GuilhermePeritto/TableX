@@ -373,11 +373,10 @@ struct State {
 }
 
 impl State {
-    /// Opens the session summary if none is running.
+    /// Opens a fresh session summary, logging any leftover one first.
     fn begin_summary(&mut self, role: Role) {
-        if self.summary.is_none() {
-            self.summary = Some(Arc::new(SessionSummary::new(role)));
-        }
+        self.end_summary();
+        self.summary = Some(Arc::new(SessionSummary::new(role)));
     }
 
     /// Logs and clears the session summary, if any.
@@ -848,7 +847,10 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                     st.audio_play.clone(),
                 ) {
                     Ok(v) => st.viewing = Some(v),
-                    Err(e) => ctx.notify.send(Event::Error(format!("Visualizador: {e}"))),
+                    Err(e) => {
+                        st.end_summary();
+                        ctx.notify.send(Event::Error(format!("Visualizador: {e}")));
+                    }
                 }
             }
             vec![]
@@ -1061,6 +1063,7 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                         ctx.notify.send(Event::Error(format!(
                             "Não foi possível compartilhar a tela: {e}"
                         )));
+                        st.end_summary();
                         st.session.sharing = tablex_session::Sharing::Idle;
                         send(st, ctx, Control::StopSharing).await;
                     }
