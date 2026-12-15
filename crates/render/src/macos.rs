@@ -177,6 +177,8 @@ pub fn monitors() -> Vec<Monitor> {
             let scale = s.backingScaleFactor() as f32;
             let hz: isize = unsafe { objc2::msg_send![&s, maximumFramesPerSecond] };
             Monitor {
+                id: screen_id(&s, i),
+                power: Power::On,
                 rect: Rect {
                     x: f.origin.x as f32,
                     y: (h - f.origin.y - f.size.height) as f32,
@@ -197,6 +199,21 @@ pub fn monitors() -> Vec<Monitor> {
             }
         })
         .collect()
+}
+
+/// CGDirectDisplayID of the screen (stable while it stays connected).
+fn screen_id(s: &NSScreen, index: usize) -> String {
+    let desc = s.deviceDescription();
+    let key = NSString::from_str("NSScreenNumber");
+    let number: Option<Retained<objc2::runtime::AnyObject>> =
+        unsafe { objc2::msg_send![&desc, objectForKey: &*key] };
+    match number {
+        Some(n) => {
+            let id: u32 = unsafe { objc2::msg_send![&n, unsignedIntValue] };
+            format!("display{id}")
+        }
+        None => format!("screen{index}"),
+    }
 }
 
 fn primary_screen_height(mtm: MainThreadMarker) -> f64 {

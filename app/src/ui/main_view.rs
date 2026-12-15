@@ -366,59 +366,43 @@ fn general(app: &mut App, ui: &mut Ui) {
             );
         });
 
-    let monitors = tablex_render::monitors().len().max(1);
     section_title(
         ui,
         "Telas",
-        Some("Como as telas aparecem ao controlar um Mac."),
+        Some("Ao controlar um Mac, os monitores ligados deste computador viram telas extras dele."),
     );
     card_frame()
         .inner_margin(egui::Margin::symmetric(18, 10))
         .show(ui, |ui| {
+            use tablex_proto::Side;
+            let label = |s: Side| match s {
+                Side::Left => "À esquerda do Mac",
+                Side::Right => "À direita do Mac",
+                Side::Above => "Acima do Mac",
+            };
             option_row(
                 ui,
-                ph::MONITOR,
-                "Usar meus monitores como telas extras do Mac",
-                &format!(
-                    "O Mac ganha {} tela{} a mais, uma em cada monitor deste computador. A tela do próprio Mac continua nele.",
-                    monitors,
-                    if monitors > 1 { "s" } else { "" }
-                ),
+                ph::ARROWS_LEFT_RIGHT,
+                "Posição das telas extras",
+                "O mouse passa da tela do Mac para as telas extras por esse lado.",
                 |ui| {
-                    changed |= toggle(ui, &mut app.settings.extend_screens).changed();
+                    let side = app.settings.extend_side;
+                    egui::ComboBox::from_id_salt("extend_side")
+                        .selected_text(RichText::new(label(side)).font(theme::medium(14.0)))
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for option in [Side::Left, Side::Right, Side::Above] {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut app.settings.extend_side,
+                                        option,
+                                        label(option),
+                                    )
+                                    .changed();
+                            }
+                        });
                 },
             );
-            if app.settings.extend_screens {
-                use tablex_proto::Side;
-                let label = |s: Side| match s {
-                    Side::Left => "À esquerda do Mac",
-                    Side::Right => "À direita do Mac",
-                    Side::Above => "Acima do Mac",
-                };
-                option_row(
-                    ui,
-                    ph::ARROWS_LEFT_RIGHT,
-                    "Posição das telas extras",
-                    "O mouse passa da tela do Mac para as telas extras por esse lado.",
-                    |ui| {
-                        let side = app.settings.extend_side;
-                        egui::ComboBox::from_id_salt("extend_side")
-                            .selected_text(RichText::new(label(side)).font(theme::medium(14.0)))
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for option in [Side::Left, Side::Right, Side::Above] {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut app.settings.extend_side,
-                                            option,
-                                            label(option),
-                                        )
-                                        .changed();
-                                }
-                            });
-                    },
-                );
-            }
         });
 
     section_title(

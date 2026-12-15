@@ -122,6 +122,8 @@ fn snapshots() {
         fullscreen: false,
         pinned: true,
         keyboard: true,
+        monitors: 2,
+        only_one_monitor: false,
     };
     let mut remote_cursor = true;
     let mut audio = true;

@@ -56,9 +56,35 @@ pub struct Rect {
     pub h: f32,
 }
 
+/// Whether a monitor is really on (HDMI plugged in but the screen powered
+/// off still shows up as a monitor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    On,
+    /// Explicitly reported off or standby.
+    Off,
+    /// Not asked, or the monitor did not answer: still counts as on.
+    Unknown,
+}
+
+impl Power {
+    pub fn label(self) -> &'static str {
+        match self {
+            Power::On => "ligado",
+            Power::Off => "desligado",
+            Power::Unknown => "desconhecido",
+        }
+    }
+}
+
 /// One of this machine's monitors.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
+    /// Stable id: `\\.\DISPLAY1` on Windows, the display number on macOS.
+    pub id: String,
+    /// [`Power::Unknown`] from [`monitors`] (reading it is slow on Windows);
+    /// fill it with [`monitor_power`].
+    pub power: Power,
     /// Area in points (same coordinates as [`ViewerWindow::frame`]).
     pub rect: Rect,
     /// Size in pixels.
@@ -87,6 +113,28 @@ pub fn monitors() -> Vec<Monitor> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     list
+}
+
+/// Power state of the monitor `id` (DDC/CI on Windows: tens of ms, so call
+/// it per request, never per frame). Always `On` on macOS.
+pub fn monitor_power(id: &str) -> Power {
+    #[cfg(target_os = "windows")]
+    return win::monitor_power(id);
+    #[allow(unreachable_code)]
+    {
+        let _ = id;
+        Power::On
+    }
+}
+
+/// Identifies a set of monitors: sorted `id:WIDTHxHEIGHT` joined by `|`.
+pub fn fingerprint(monitors: &[Monitor]) -> String {
+    let mut parts: Vec<String> = monitors
+        .iter()
+        .map(|m| format!("{}:{}x{}", m.id, m.width, m.height))
+        .collect();
+    parts.sort();
+    parts.join("|")
 }
 
 /// Puts this app's window titled `title` above every other window, on every

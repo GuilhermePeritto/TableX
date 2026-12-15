@@ -144,11 +144,15 @@ impl Probe for Monitors {
     }
 
     fn run(&mut self, _ui: &dyn Prompt) -> Check {
-        let list = MONITORS
+        let mut list = MONITORS
             .lock()
             .unwrap()
             .take()
             .unwrap_or_else(tablex_render::monitors);
+        // DDC/CI is slow and not main-thread-bound: fine on this worker.
+        for m in &mut list {
+            m.power = tablex_render::monitor_power(&m.id);
+        }
         let (status, detail) = describe_monitors(&list);
         Check {
             name: self.name(),
@@ -167,12 +171,13 @@ fn describe_monitors(list: &[tablex_render::Monitor]) -> (Status, String) {
         .enumerate()
         .map(|(i, m)| {
             format!(
-                "Monitor {}: {}x{}, escala {:.2}, {:.0} Hz{}",
+                "Monitor {}: {}x{}, escala {:.2}, {:.0} Hz, energia {}{}",
                 i + 1,
                 m.width,
                 m.height,
                 m.scale,
                 m.refresh_hz,
+                m.power.label(),
                 if m.primary { ", principal" } else { "" }
             )
         })
@@ -384,6 +389,8 @@ mod tests {
 
     fn monitor(primary: bool) -> tablex_render::Monitor {
         tablex_render::Monitor {
+            id: "display1".into(),
+            power: tablex_render::Power::On,
             rect: tablex_render::Rect {
                 x: 0.0,
                 y: 0.0,
@@ -405,7 +412,7 @@ mod tests {
         assert_eq!(status, Status::Ok);
         assert_eq!(
             detail,
-            "Monitor 1: 2560x1440, escala 2.00, 60 Hz, principal; Monitor 2: 2560x1440, escala 2.00, 60 Hz"
+            "Monitor 1: 2560x1440, escala 2.00, 60 Hz, energia ligado, principal; Monitor 2: 2560x1440, escala 2.00, 60 Hz, energia ligado"
         );
         assert_eq!(describe_monitors(&[]).0, Status::Falhou);
     }

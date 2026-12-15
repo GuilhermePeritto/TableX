@@ -553,6 +553,10 @@ pub fn monitors() -> Vec<Monitor> {
             };
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             Some(Monitor {
+                id: String::from_utf16_lossy(
+                    &info.szDevice[..info.szDevice.iter().position(|&c| c == 0).unwrap_or(32)],
+                ),
+                power: Power::Unknown,
                 rect: Rect {
                     x: r.left as f32 / scale,
                     y: r.top as f32 / scale,
@@ -568,6 +572,70 @@ pub fn monitors() -> Vec<Monitor> {
             })
         })
         .collect()
+}
+
+/// DDC/CI "power mode" (VCP 0xD6): 1 = on, 2..=5 = standby/suspend/off.
+/// Monitors that do not speak DDC/CI answer nothing: that is `Unknown`, not
+/// `Off`.
+pub fn monitor_power(id: &str) -> Power {
+    use windows::Win32::Devices::Display::{
+        DestroyPhysicalMonitors, GetNumberOfPhysicalMonitorsFromHMONITOR,
+        GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
+    };
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _rect: *mut RECT,
+        list: LPARAM,
+    ) -> windows::core::BOOL {
+        unsafe { (*(list.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        true.into()
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut handles as *mut _ as isize),
+        );
+    }
+    for m in handles {
+        unsafe {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(m, &mut info as *mut _ as *mut MONITORINFO).as_bool() {
+                continue;
+            }
+            let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+            if String::from_utf16_lossy(&info.szDevice[..len]) != id {
+                continue;
+            }
+            let mut count = 0u32;
+            if GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut count).is_err() || count == 0 {
+                return Power::Unknown;
+            }
+            let mut physical = vec![PHYSICAL_MONITOR::default(); count as usize];
+            if GetPhysicalMonitorsFromHMONITOR(m, &mut physical).is_err() {
+                return Power::Unknown;
+            }
+            let (mut current, mut max) = (0u32, 0u32);
+            let ok = GetVCPFeatureAndVCPFeatureReply(
+                physical[0].hPhysicalMonitor,
+                0xD6,
+                None,
+                &mut current,
+                Some(&mut max),
+            ) != 0;
+            let _ = DestroyPhysicalMonitors(&physical);
+            return match (ok, current) {
+                (true, 1) => Power::On,
+                (true, 2..=5) => Power::Off,
+                _ => Power::Unknown,
+            };
+        }
+    }
+    Power::Unknown
 }
 
 impl Win32Viewer {

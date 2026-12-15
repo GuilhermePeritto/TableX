@@ -9,6 +9,7 @@ mod media;
 mod peer;
 mod permissions;
 mod remote;
+mod screens;
 mod selftest;
 mod settings;
 mod summary;

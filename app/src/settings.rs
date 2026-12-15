@@ -1,6 +1,7 @@
 //! User settings, persisted as JSON in the OS config folder
 //! (macOS: ~/Library/Application Support/TableX, Windows: %APPDATA%\TableX).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,9 @@ pub struct Settings {
     pub extend_side: tablex_proto::Side,
     /// Look for new versions automatically (GitHub releases).
     pub check_updates: bool,
+    /// "Use only this monitor": monitor ids picked for a set of monitors
+    /// (key = `tablex_render::fingerprint`).
+    pub monitor_choice: HashMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
@@ -113,6 +117,7 @@ impl Default for Settings {
             extend_screens: false,
             extend_side: tablex_proto::Side::Left,
             check_updates: true,
+            monitor_choice: HashMap::new(),
         }
     }
 }

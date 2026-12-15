@@ -16,7 +16,7 @@ use crate::media::Snapshot;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
-pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(690.0, 52.0);
+pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(738.0, 52.0);
 pub const AUDIO: egui::Vec2 = egui::Vec2::new(210.0, 50.0);
 pub const ZOOM: egui::Vec2 = egui::Vec2::new(250.0, 50.0);
 
@@ -102,6 +102,10 @@ pub struct ToolbarState {
     pub pinned: bool,
     /// Keys typed now go to the remote.
     pub keyboard: bool,
+    /// How many monitors this computer has (the item below needs 2+).
+    pub monitors: usize,
+    /// A "use only this monitor" choice is remembered for this setup.
+    pub only_one_monitor: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +113,8 @@ pub struct ToolbarActions {
     pub stop: bool,
     pub toggle_fullscreen: bool,
     pub toggle_pin: bool,
+    /// "Usar só este monitor" / "Usar todos os monitores" was clicked.
+    pub toggle_monitor: bool,
     /// The grip is being dragged this frame.
     pub dragging: bool,
     pub drag_started: bool,
@@ -218,6 +224,19 @@ pub fn toolbar_ui(
         .clicked()
     {
         out.toggle_pin = true;
+    }
+    if s.monitors >= 2 {
+        let (icon, tip) = if s.only_one_monitor {
+            (ph::MONITOR, "Usar todos os monitores")
+        } else {
+            (ph::MONITOR_PLAY, "Usar só este monitor")
+        };
+        if widgets::icon_button(ui, icon, 34.0, s.only_one_monitor)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            out.toggle_monitor = true;
+        }
     }
     separator(ui);
     if widgets::danger_button(ui, ph::X, "Encerrar").clicked() {
@@ -429,6 +448,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .remote_control
             .as_ref()
             .is_some_and(|rc| rc.keys_remote()),
+        monitors: app.local_monitors.len(),
+        only_one_monitor: app
+            .settings
+            .monitor_choice
+            .contains_key(&app.local_fingerprint),
     };
 
     let mut actions = ToolbarActions::default();
@@ -471,6 +495,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     }
 
+    if actions.toggle_monitor {
+        // The monitor this toolbar is on (the viewer's centre, in points).
+        let (mx, my) = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+        let here = tablex_render::monitors()
+            .into_iter()
+            .find(|m| contains(&m.rect, 0.0, (mx, my)))
+            .map(|m| m.id);
+        let only = if state.only_one_monitor { None } else { here };
+        if only.is_some() || state.only_one_monitor {
+            app.choose_monitor(only);
+            return;
+        }
+    }
     if actions.toggle_fullscreen {
         for v in &app.viewers {
             v.window.set_fullscreen(!fullscreen);

@@ -161,6 +161,13 @@ pub struct App {
     remote_control: Option<RemoteControl>,
     /// This machine's monitors (logical points), refreshed every second.
     local_monitors: Vec<tablex_render::Rect>,
+    /// `tablex_render::fingerprint` of the monitors above.
+    local_fingerprint: String,
+    /// Monitors asked to become Mac screens for the session being opened
+    /// (index = `StreamParams::local_monitor`).
+    extend_monitors: Vec<tablex_render::Monitor>,
+    /// Connect again to the last target once the current session is over.
+    pending_reconnect: bool,
     /// Last remote pointer shape (applied to new viewer windows too).
     cursor_shape: Option<tablex_render::Cursor>,
     /// Viewer toolbars on screen this frame (clicks there stay local).
@@ -251,6 +258,9 @@ impl App {
             input_enabled: true,
             remote_control: None,
             local_monitors: Vec::new(),
+            local_fingerprint: String::new(),
+            extend_monitors: Vec::new(),
+            pending_reconnect: false,
             cursor_shape: None,
             overlay_rects: Vec::new(),
             overlay_fullscreen: false,
@@ -307,7 +317,9 @@ impl App {
         }
         let first = self.permissions_checked.elapsed() > Duration::from_secs(5);
         self.permissions_checked = Instant::now();
-        self.local_monitors = tablex_render::monitors().iter().map(|m| m.rect).collect();
+        let monitors = tablex_render::monitors();
+        self.local_monitors = monitors.iter().map(|m| m.rect).collect();
+        self.local_fingerprint = tablex_render::fingerprint(&monitors);
         let before = self.missing_permissions.clone();
         self.missing_permissions = permissions::missing();
         if first && !self.missing_permissions.is_empty() && self.dialog.is_none() {
@@ -521,7 +533,8 @@ impl App {
         };
         self.settings.last_target = target;
         self.settings.save();
-        self.send(Command::SetExtend(self.extend_request()));
+        let extend = self.extend_request();
+        self.send(Command::SetExtend(extend));
         self.mode = Mode::Connecting;
         self.status = Some((false, format!("Conectando a {addr}…")));
         self.send(Command::Control {
@@ -531,12 +544,50 @@ impl App {
         });
     }
 
-    /// "Use my monitors as extra screens": one per local monitor.
-    fn extend_request(&self) -> Option<tablex_proto::ExtendRequest> {
-        if !self.settings.extend_screens {
+    /// The monitors that become Mac screens: powered-on ones, or the one the
+    /// user picked for this set of monitors. Logs each decision.
+    fn screens_to_extend(&self) -> Vec<tablex_render::Monitor> {
+        let mut all = tablex_render::monitors();
+        for m in &mut all {
+            m.power = tablex_render::monitor_power(&m.id);
+        }
+        let choice = self
+            .settings
+            .monitor_choice
+            .get(&tablex_render::fingerprint(&all));
+        let used = crate::screens::screens_for(&all, choice.map(Vec::as_slice));
+        for m in &all {
+            tracing::info!(
+                "monitor {} {}x{} escala {} energia {} → {}",
+                m.id,
+                m.width,
+                m.height,
+                m.scale,
+                m.power.label(),
+                if used.iter().any(|u| u.id == m.id) {
+                    "usar"
+                } else {
+                    "ignorar"
+                }
+            );
+        }
+        used
+    }
+
+    /// "Use my monitors as extra screens": one per usable local monitor.
+    /// Always asked for (a non-Mac sharer simply ignores it); only a remote
+    /// already known not to be a Mac is skipped.
+    fn extend_request(&mut self) -> Option<tablex_proto::ExtendRequest> {
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.0.os != tablex_proto::Os::MacOs)
+        {
             return None;
         }
-        let monitors: Vec<_> = tablex_render::monitors()
+        self.extend_monitors = self.screens_to_extend();
+        let monitors: Vec<_> = self
+            .extend_monitors
             .iter()
             .map(|m| tablex_proto::VirtualSpec {
                 width: m.width,
@@ -549,6 +600,28 @@ impl App {
             monitors,
             side: self.settings.extend_side,
         })
+    }
+
+    /// "Usar só este monitor" / "Usar todos os monitores" in the session
+    /// bar: remembers the choice for this set of monitors and reconnects.
+    pub(super) fn choose_monitor(&mut self, only: Option<String>) {
+        let key = self.local_fingerprint.clone();
+        match only {
+            Some(id) => {
+                self.settings.monitor_choice.insert(key, vec![id]);
+            }
+            None => {
+                self.settings.monitor_choice.remove(&key);
+            }
+        }
+        self.settings.save();
+        let count = self.screens_to_extend().len();
+        self.toast(format!(
+            "Reconectando com {count} tela{}…",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.pending_reconnect = true;
+        self.end_control();
     }
 
     /// This user ends the session in which this machine controls another.
@@ -606,6 +679,7 @@ impl App {
                     let active = !matches!(self.mode, Mode::Idle) || self.sharing.is_some();
                     let name = self.remote_name();
                     self.remote = None;
+                    self.pending_reconnect = false;
                     self.close_viewers();
                     self.mode = Mode::Idle;
                     self.sharing = None;
@@ -625,10 +699,7 @@ impl App {
                         .remote
                         .as_ref()
                         .is_some_and(|r| r.0.os == tablex_proto::Os::MacOs);
-                    if self.settings.extend_screens
-                        && is_mac
-                        && streams.iter().all(|s| s.local_monitor.is_none())
-                    {
+                    if is_mac && streams.iter().all(|s| s.local_monitor.is_none()) {
                         self.notice = Some(
                             "O Mac não conseguiu criar as telas extras; mostrando a tela dele."
                                 .into(),
@@ -651,6 +722,12 @@ impl App {
                     let was = matches!(self.mode, Mode::Controlling { .. });
                     if was || matches!(self.mode, Mode::Connecting) {
                         self.mode = Mode::Idle;
+                    }
+                    if std::mem::take(&mut self.pending_reconnect) {
+                        self.ending_locally = false;
+                        self.target = self.settings.last_target.clone();
+                        self.connect();
+                        continue;
                     }
                     if was && !std::mem::take(&mut self.ending_locally) {
                         let name = self.remote_name();
@@ -757,7 +834,12 @@ impl App {
                     // Several screens (or extra screens): each on its own monitor.
                     if streams.len() > 1 || s.local_monitor.is_some() {
                         let index = s.local_monitor.map_or(i, |m| m as usize);
-                        if let Some(m) = monitors.get(index) {
+                        let target = if s.local_monitor.is_some() {
+                            self.extend_monitors.get(index)
+                        } else {
+                            monitors.get(index)
+                        };
+                        if let Some(m) = target {
                             v.window.place_on(m);
                         }
                     }
