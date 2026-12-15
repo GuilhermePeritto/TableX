@@ -83,6 +83,30 @@ TABLEX_SYNTHETIC=1 tablex      # app compartilhando o padrão sintético
 cargo test -p tablex snapshots -- --ignored   # PNGs em target/snapshots/
 ```
 
+## Autoteste
+
+Os dois computadores precisam rodar a **mesma versão** (0.2.0 não conversa com 0.1.x;
+o app avisa para atualizar o outro lado).
+
+Em Configurações, **Testar este computador** (ou `tablex selftest` no terminal)
+verifica monitores, vídeo, teclado, som do sistema, reprodução e microfone, e diz o
+que falha em cada computador (Ok / Aviso / Falha). O relatório fica salvo na pasta de
+dados do app, ao lado do `tablex.log`. Para o teste de Mac, rode pelo app
+(`open -n -W dist/TableX.app --args selftest`), que é quem tem as permissões.
+
+## Microfone TableX
+
+No Mac, o microfone do Windows aparece como o dispositivo de áudio **TableX**
+(driver AudioServerPlugIn em `mac-driver/`, gerado por `scripts/bundle-macos.sh`).
+Escolha "TableX" como microfone no Meet/Zoom. O driver só é instalado quando você
+clica em **Instalar** no autoteste (a senha de administrador é pedida uma vez).
+
+Para desinstalar:
+
+```sh
+sudo rm -rf /Library/Audio/Plug-Ins/HAL/TableXAudio.driver && sudo killall coreaudiod
+```
+
 ## Estado
 
 - [x] Fase 1 — workspace, protocolo, rede QUIC simétrica, sessão, UI
