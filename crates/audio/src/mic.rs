@@ -10,13 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::synthetic::Synthetic;
-use crate::{AudioError, PcmChunk, SystemAudioCapture};
+use crate::{AudioError, DEFAULT_CHECK, DeviceHealth, PcmChunk, SystemAudioCapture};
 
 pub struct MicCapture {
     device: String,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     synthetic: Option<Synthetic>,
+    health: Arc<DeviceHealth>,
 }
 
 fn now_us() -> u64 {
@@ -52,11 +53,14 @@ impl MicCapture {
                 stop: Arc::default(),
                 thread: None,
                 synthetic: Some(synthetic),
+                health: Arc::default(),
             });
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<String, AudioError>>();
+        let health = Arc::new(DeviceHealth::default());
+        let health2 = health.clone();
         let thread = std::thread::Builder::new()
             .name("tablex-mic".into())
             .spawn(move || {
@@ -76,10 +80,12 @@ impl MicCapture {
                     let config: cpal::StreamConfig = supported.into();
                     let (rate, channels) = (config.sample_rate.0, config.channels as usize);
                     let mut mono = Vec::new();
+                    let (called, failed) = (health2.clone(), health2.clone());
                     let stream = device
                         .build_input_stream(
                             &config,
                             move |data: &[f32], _| {
+                                called.called();
                                 downmix(data, channels, &mut mono);
                                 on_chunk(PcmChunk {
                                     channels: 1,
@@ -88,20 +94,34 @@ impl MicCapture {
                                     capture_us: now_us(),
                                 });
                             },
-                            |e| tracing::warn!("microphone: {e}"),
+                            move |e| {
+                                tracing::warn!("microphone: {e}");
+                                failed.fail();
+                            },
                             None,
                         )
                         .map_err(|e| AudioError::Os(e.to_string()))?;
                     stream.play().map_err(|e| AudioError::Os(e.to_string()))?;
+                    health2.called(); // opening may have taken seconds
                     let name = device.name().unwrap_or_default();
                     tracing::info!("microphone: {name} · {rate} Hz · {channels} ch");
                     Ok((stream, name))
                 })();
                 match opened {
                     Ok((stream, name)) => {
-                        let _ = tx.send(Ok(name));
+                        let _ = tx.send(Ok(name.clone()));
+                        let mut checked = std::time::Instant::now();
                         while !stop2.load(Ordering::Relaxed) {
                             std::thread::park_timeout(Duration::from_millis(200));
+                            if checked.elapsed() >= DEFAULT_CHECK {
+                                checked = std::time::Instant::now();
+                                let now = cpal::default_host()
+                                    .default_input_device()
+                                    .and_then(|d| d.name().ok());
+                                if now.is_some_and(|n| n != name) {
+                                    health2.fail(); // another microphone was picked
+                                }
+                            }
                         }
                         drop(stream);
                     }
@@ -119,12 +139,19 @@ impl MicCapture {
             stop,
             thread: Some(thread),
             synthetic: None,
+            health,
         })
     }
 
     /// Name of the input device.
     pub fn device_name(&self) -> &str {
         &self.device
+    }
+
+    /// Still delivering, and still the default input. When false, stop this
+    /// capture and start another.
+    pub fn healthy(&self) -> bool {
+        self.synthetic.is_some() || self.health.ok()
     }
 
     pub fn stop(&mut self) {

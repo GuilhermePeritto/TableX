@@ -140,6 +140,19 @@ pub fn spawn(
     quality: Quality,
     identity: Identity,
 ) -> anyhow::Result<PeerHandle> {
+    spawn_with(name, policy, quality, identity, false)
+}
+
+/// `synthetic`: a peer for [`crate::loopback`]. It is reachable only from this
+/// computer, shares the test pattern and a tone, and touches neither the
+/// keyboard and mouse nor the clipboard nor the microphone.
+pub fn spawn_with(
+    name: String,
+    policy: Policy,
+    quality: Quality,
+    identity: Identity,
+    synthetic: bool,
+) -> anyhow::Result<PeerHandle> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -148,6 +161,9 @@ pub fn spawn(
 
     let peer = rt
         .block_on(async {
+            if synthetic {
+                return Peer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), &identity);
+            }
             let default = SocketAddr::from(([0, 0, 0, 0], tablex_proto::DEFAULT_PORT));
             match Peer::bind(default, &identity) {
                 Ok(p) => Ok(p),
@@ -169,19 +185,20 @@ pub fn spawn(
     let repaint: Repaint = Default::default();
     let stats = Arc::new(Stats::default());
     let rtt_us = Arc::new(Mutex::new(None));
-    let discovery = Discovery::start(&name, os_label(Os::current()), listen.port(), &code)
-        .map_err(|e| tracing::warn!("LAN discovery unavailable: {e}"))
-        .ok();
+    let discovery = if synthetic {
+        None
+    } else {
+        Discovery::start(&name, os_label(Os::current()), listen.port(), &code)
+            .map_err(|e| tracing::warn!("LAN discovery unavailable: {e}"))
+            .ok()
+    };
 
     let local = PeerInfo {
         version: PROTOCOL_VERSION,
         name: name.clone(),
         os: Os::current(),
         allow_control: true,
-        displays: crate::media::capture_source()
-            .ok()
-            .and_then(|c| c.displays().ok())
-            .unwrap_or_default(),
+        displays: local_displays(synthetic),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
     let ctx = Ctx {
@@ -192,6 +209,7 @@ pub fn spawn(
         commands: cmd_tx.clone(),
         stats: stats.clone(),
         rtt_us: rtt_us.clone(),
+        synthetic,
     };
     std::thread::Builder::new()
         .name("tablex-runtime".into())
@@ -214,6 +232,41 @@ pub fn spawn(
     })
 }
 
+fn local_displays(synthetic: bool) -> Vec<tablex_proto::DisplayInfo> {
+    crate::media::capture_source(synthetic)
+        .ok()
+        .and_then(|c| c.displays().ok())
+        .unwrap_or_default()
+}
+
+/// Our Hello with the monitors connected right now: they may have changed
+/// since the app started (laptop docked, TV turned on).
+async fn current_hello(hello: Control, synthetic: bool) -> Control {
+    let Control::Hello(mut info) = hello else {
+        return hello;
+    };
+    let listing = tokio::task::spawn_blocking(move || local_displays(synthetic));
+    match tokio::time::timeout(Duration::from_secs(1), listing).await {
+        Ok(Ok(displays)) if !displays.is_empty() => info.displays = displays,
+        _ => tracing::warn!("could not list the monitors again; using the last list"),
+    }
+    Control::Hello(info)
+}
+
+/// Keeps the clock in sync. Polled only while connected, so ticks missed in
+/// between (hours, or a suspended computer) must not come out all at once.
+fn ping_timer() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval(Duration::from_millis(500));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
+/// Both sides asked to control each other at the same moment: the request of
+/// the lower device code stands (both reach the same answer on their own).
+fn our_request_stands(ours: &str, theirs: &str) -> bool {
+    ours < theirs
+}
+
 #[derive(Clone)]
 struct Notifier {
     tx: mpsc::Sender<Event>,
@@ -234,6 +287,8 @@ struct Ctx {
     commands: tmpsc::UnboundedSender<Command>,
     stats: Arc<Stats>,
     rtt_us: Arc<Mutex<Option<u64>>>,
+    /// See [`spawn_with`].
+    synthetic: bool,
 }
 
 /// Picks the LAN address the OS would route through. `connect` on UDP sends
@@ -270,6 +325,7 @@ fn choose_streams(
     quality: Quality,
     request: &StreamRequest,
     virtuals: &Mutex<Vec<VirtualDisplay>>,
+    synthetic: bool,
 ) -> Result<Vec<StreamParams>, String> {
     let codecs = &request.codecs;
     // "Use my monitors as extra screens": create them and show only those
@@ -294,13 +350,16 @@ fn choose_streams(
         .find(|c| ours.contains(c))
         .copied()
         .ok_or("no common video codec")?;
-    let capturer = crate::media::capture_source().map_err(|e| e.to_string())?;
+    let capturer = crate::media::capture_source(synthetic).map_err(|e| e.to_string())?;
     let available = capturer
         .displays()
         .map_err(|e| format!("screen capture: {e}"))?;
+    // The monitors changed since the other side got our list: none of the ones
+    // it knows is left, so show what there is instead of refusing.
+    let stale = !extended && !available.iter().any(|d| displays.contains(&d.id));
     let streams: Vec<_> = available
         .iter()
-        .filter(|d| displays.contains(&d.id))
+        .filter(|d| stale || displays.contains(&d.id))
         .map(|d| {
             let longest = d.width.max(d.height);
             let scale = quality
@@ -339,10 +398,10 @@ fn choose_streams(
             extend: None,
             ..request.clone()
         };
-        return choose_streams(quality, &plain, virtuals);
+        return choose_streams(quality, &plain, virtuals, synthetic);
     }
     if streams.is_empty() {
-        return Err("none of the requested displays exist".into());
+        return Err("nenhum monitor disponível para compartilhar".into());
     }
     Ok(streams)
 }
@@ -375,6 +434,8 @@ struct State {
     injection: Option<Injection>,
     /// Last Secure Keyboard Entry warning (rate limit).
     secure_warned: Option<std::time::Instant>,
+    /// Last "could not send" error shown (rate limit).
+    send_warned: Option<std::time::Instant>,
     clipboard: Option<ClipboardSync>,
     sync_clipboard: bool,
     /// What our control requests ask for (extra screens or not).
@@ -521,6 +582,12 @@ impl State {
         *ctx.rtt_us.lock().unwrap() = None;
     }
 
+    /// The microphone goes to the remote. Never opened by a synthetic peer.
+    fn wants_mic(&self, synthetic: bool) -> bool {
+        let remote = self.session.remote.as_ref().map(|r| r.os);
+        !synthetic && crate::media::wants_mic(remote, self.mic_muted)
+    }
+
     /// A session (either direction) is running or being set up.
     fn in_session(&self) -> bool {
         self.sharing.is_some()
@@ -545,10 +612,13 @@ impl State {
             && matches!(self.session.controlling, tablex_session::Controlling::Idle)
     }
 
-    fn choose(&self) -> impl FnOnce(&StreamRequest) -> Result<Vec<StreamParams>, String> + use<> {
+    fn choose(
+        &self,
+        synthetic: bool,
+    ) -> impl FnOnce(&StreamRequest) -> Result<Vec<StreamParams>, String> + use<> {
         let q = self.quality;
         let virtuals = self.virtuals.clone();
-        move |r| choose_streams(q, r, &virtuals)
+        move |r| choose_streams(q, r, &virtuals, synthetic)
     }
 }
 
@@ -577,12 +647,13 @@ async fn run(
     // Accept loop: each handshake runs in its own task (bounded by a
     // timeout), so a slow or silent peer never blocks anything else.
     {
-        let (peer, net_tx) = (peer.clone(), net_tx.clone());
+        let (peer, net_tx, synthetic) = (peer.clone(), net_tx.clone(), ctx.synthetic);
         tokio::spawn(async move {
             while let Some(incoming) = peer.incoming().await {
                 let hello = hello_rx.borrow().clone();
                 let net_tx = net_tx.clone();
                 tokio::spawn(async move {
+                    let hello = current_hello(hello, synthetic).await;
                     match Peer::finish_accept(incoming, &hello).await {
                         Ok(link) => {
                             let _ = net_tx.send(NetEvent::Incoming(link));
@@ -613,6 +684,7 @@ async fn run(
         audio_play: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         injection: None,
         secure_warned: None,
+        send_warned: None,
         clipboard: None,
         sync_clipboard: true,
         extend: None,
@@ -624,7 +696,7 @@ async fn run(
         mic_offered: false,
         mic_declined: false,
     };
-    let mut ping = tokio::time::interval(Duration::from_millis(500));
+    let mut ping = ping_timer();
 
     loop {
         tokio::select! {
@@ -638,9 +710,17 @@ async fn run(
             }
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
+                // Input and the like: hot path, changes no state.
+                let only_sends = matches!(cmd, Command::SendControl(_));
+                let quit = matches!(cmd, Command::Shutdown(_));
                 handle_command(cmd, &mut st, &peer, &net_tx, &ctx).await;
-                services(&mut st, &ctx);
-                let _ = hello_tx.send(st.session.hello());
+                if quit {
+                    break;
+                }
+                if !only_sends {
+                    services(&mut st, &ctx);
+                    let _ = hello_tx.send(st.session.hello());
+                }
             }
             msg = async { st.link.as_mut().unwrap().recv().await }, if st.link.is_some() => match msg {
                 Ok(msg) => {
@@ -692,7 +772,7 @@ fn services(st: &mut State, ctx: &Ctx) {
     if st.injection.is_some() && (st.sharing.is_none() || !st.session.policy.allow_control) {
         drop_blocking(st.injection.take());
     }
-    let want_clipboard = active && st.sync_clipboard;
+    let want_clipboard = active && st.sync_clipboard && !ctx.synthetic;
     if want_clipboard && st.clipboard.is_none() {
         let commands = ctx.commands.clone();
         st.clipboard = ClipboardSync::start(move |data| {
@@ -826,10 +906,25 @@ async fn handle_net(ev: NetEvent, st: &mut State, ctx: &Ctx) {
 type NetTx = tmpsc::UnboundedSender<NetEvent>;
 
 async fn send(st: &mut State, ctx: &Ctx, msg: Control) {
-    if let Some(l) = st.link.as_mut() {
-        if let Err(e) = l.send(&msg).await {
-            ctx.notify
-                .send(Event::Error(format!("Falha ao enviar: {e}")));
+    let Some(l) = st.link.as_mut() else { return };
+    // Images go on their own stream, behind keys and clicks.
+    let sent = match &msg {
+        Control::Clipboard(_) => l.send_clipboard(&msg).await,
+        _ => l.send(&msg).await,
+    };
+    match sent {
+        // Closed: the loop is about to see it and say "disconnected".
+        Ok(()) | Err(NetError::Closed) => {}
+        Err(e) => {
+            if st
+                .send_warned
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+            {
+                st.send_warned = Some(std::time::Instant::now());
+                tracing::warn!("send: {e}");
+                ctx.notify
+                    .send(Event::Error(format!("Falha ao enviar: {e}")));
+            }
         }
     }
 }
@@ -876,7 +971,9 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                 let attempt = st.next_attempt;
                 st.connecting = Some(attempt);
                 let (peer, net_tx, hello) = (peer.clone(), net_tx.clone(), st.session.hello());
+                let synthetic = ctx.synthetic;
                 tokio::spawn(async move {
+                    let hello = current_hello(hello, synthetic).await;
                     let result = peer.connect(addr, &hello).await;
                     let _ = net_tx.send(NetEvent::Dialed {
                         attempt,
@@ -897,7 +994,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
         Command::StopControl => st.session.stop_controlling(),
         Command::StopSharing => st.session.stop_sharing(),
         Command::Answer(accept) => {
-            let choose = st.choose();
+            let choose = st.choose(ctx.synthetic);
             st.session.answer_request(accept, choose)
         }
         Command::SetPolicy(policy) => {
@@ -929,10 +1026,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
         Command::SetMic { muted } => {
             st.mic_muted = muted;
             if let Some(v) = &st.viewing {
-                v.set_mic(crate::media::wants_mic(
-                    st.session.remote.as_ref().map(|r| r.os),
-                    muted,
-                ));
+                v.set_mic(st.wants_mic(ctx.synthetic));
             }
             vec![]
         }
@@ -987,7 +1081,7 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                     },
                     st.audio_play.clone(),
                     st.summary.clone(),
-                    crate::media::wants_mic(st.session.remote.as_ref().map(|r| r.os), st.mic_muted),
+                    st.wants_mic(ctx.synthetic),
                     {
                         let notify = ctx.notify.clone();
                         Arc::new(move |text| notify.send(Event::Notice(text)))
@@ -995,8 +1089,10 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
                 ) {
                     Ok(v) => st.viewing = Some(v),
                     Err(e) => {
-                        st.end_summary();
                         ctx.notify.send(Event::Error(format!("Visualizador: {e}")));
+                        // The other side is already sharing: end it there too.
+                        let actions = st.session.stop_controlling();
+                        apply(actions, st, ctx).await;
                     }
                 }
             }
@@ -1055,12 +1151,29 @@ async fn handle_message(msg: Control, st: &mut State, ctx: &Ctx) {
             send(st, ctx, Control::Reject { reason }).await;
             return;
         }
+        Control::RequestControl { .. }
+            if st.session.controlling == tablex_session::Controlling::Requested =>
+        {
+            let theirs = st.remote_code.clone().unwrap_or_default();
+            if our_request_stands(&st.our_code, &theirs) {
+                let reason = RejectReason::Other(
+                    "Os dois computadores pediram o controle ao mesmo tempo; vale o pedido do outro."
+                        .into(),
+                );
+                send(st, ctx, Control::Reject { reason }).await;
+                return;
+            }
+            // Theirs stands: withdraw ours, then handle it below.
+            let actions = st.session.stop_controlling();
+            apply(actions, st, ctx).await;
+        }
         Control::RequestKeyframe { display_id } => {
             if let Some(s) = &st.sharing {
                 s.request_keyframe(display_id);
             }
             return;
         }
+        Control::Input(ev) if !ev.is_sane() => return,
         Control::Input(ev) => {
             if let (Some(sum), tablex_proto::InputEvent::Key { .. }) = (&st.summary, &ev) {
                 sum.keys_received
@@ -1136,7 +1249,7 @@ async fn handle_message(msg: Control, st: &mut State, ctx: &Ctx) {
         _ => {}
     }
     let was_unknown = st.session.remote.is_none();
-    let choose = st.choose();
+    let choose = st.choose(ctx.synthetic);
     let mut actions = st.session.on_message(msg, choose);
     if was_unknown {
         if let (Some(info), Some(l)) = (&st.session.remote, &st.link) {
@@ -1197,6 +1310,7 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                 });
                 let share_audio = st.audio_share.clone();
                 let summary = st.summary.clone();
+                let synthetic = ctx.synthetic;
                 let commands = ctx.commands.clone();
                 let on_audio_stalled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = commands.send(Command::AudioStalled);
@@ -1211,6 +1325,7 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                         share_audio,
                         summary,
                         on_audio_stalled,
+                        synthetic,
                     )
                 })
                 .await
@@ -1218,7 +1333,7 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                     Ok(Ok(s)) => {
                         st.sharing = Some(s);
                         st.update_mute();
-                        if st.session.policy.allow_control {
+                        if st.session.policy.allow_control && !synthetic {
                             match Injection::start() {
                                 Ok(i) => st.injection = Some(i),
                                 Err(reason) => {
@@ -1289,6 +1404,45 @@ mod tests {
         // A Mac controller, or no remote known.
         assert!(!should_mute(Some(Os::MacOs), true, true));
         assert!(!should_mute(None, true, true));
+    }
+
+    /// An hour without a connection must not become 7200 pings at once.
+    #[tokio::test(start_paused = true)]
+    async fn idle_time_does_not_become_a_burst_of_pings() {
+        let mut timer = ping_timer();
+        timer.tick().await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        let start = tokio::time::Instant::now();
+        for _ in 0..5 {
+            timer.tick().await;
+        }
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn crossed_requests_have_one_winner() {
+        assert_ne!(
+            our_request_stands("AAAA", "BBBB"),
+            our_request_stands("BBBB", "AAAA")
+        );
+    }
+
+    /// The controller has the monitor list of when it connected.
+    #[test]
+    fn a_changed_monitor_list_still_shares_something() {
+        let codecs = tablex_codec::supported_codecs();
+        if codecs.is_empty() {
+            return; // no video codec on this machine (CI)
+        }
+        let ask = |displays| StreamRequest {
+            displays,
+            codecs: codecs.clone(),
+            extend: None,
+        };
+        let choose =
+            |displays| choose_streams(Quality::Auto, &ask(displays), &Mutex::default(), true);
+        assert_eq!(choose(vec![0]).unwrap().len(), 1);
+        assert_eq!(choose(vec![999]).unwrap()[0].display_id, 0);
     }
 
     #[test]

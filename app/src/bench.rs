@@ -2,7 +2,10 @@
 //! localhost QUIC link (capture → encode → FEC → network → reassemble →
 //! decode) and reports per-stage latency. Same command on every OS.
 //!
-//! Usage: tablex bench [--synthetic] [--seconds N] [--codec hevc|h264] [--scale F] [--fec PCT] [--loss PCT]
+//! `--session` runs the app's own session between two local peers instead
+//! (test pattern; only `--seconds` applies).
+//!
+//! Usage: tablex bench [--session] [--synthetic] [--seconds N] [--codec hevc|h264] [--scale F] [--fec PCT] [--loss PCT]
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -23,6 +26,7 @@ struct Opts {
     fec: usize,
     loss: u32,
     synthetic: bool,
+    session: bool,
     fps: Option<u32>,
 }
 
@@ -34,6 +38,7 @@ fn parse(args: &[String]) -> anyhow::Result<Opts> {
         fec: 20,
         loss: 0,
         synthetic: false,
+        session: false,
         fps: None,
     };
     let mut it = args.iter();
@@ -42,6 +47,7 @@ fn parse(args: &[String]) -> anyhow::Result<Opts> {
         match a.as_str() {
             "--fps" => o.fps = Some(val()?.parse()?),
             "--synthetic" => o.synthetic = true,
+            "--session" => o.session = true,
             "--seconds" => o.seconds = val()?.parse()?,
             "--scale" => o.scale = val()?.parse()?,
             "--fec" => o.fec = val()?.parse()?,
@@ -93,6 +99,15 @@ fn lose(seq: &mut u64, loss_pct: u32) -> bool {
 pub fn run(args: &[String]) -> anyhow::Result<()> {
     tracing::info!("starting bench");
     let opts = parse(args)?;
+    if opts.session {
+        let o = crate::loopback::run(Duration::from_secs(opts.seconds))
+            .map_err(|e| anyhow::anyhow!(e))?;
+        println!(
+            "session: first frame {:.0} ms, {:.0} fps, capture->screen p50 {:.1} ms p95 {:.1} ms, lost {}; reconnected",
+            o.first_frame_ms, o.fps, o.p50_ms, o.p95_ms, o.lost
+        );
+        return Ok(());
+    }
     let rt = tokio::runtime::Runtime::new()?;
 
     let mut capturer = if opts.synthetic {

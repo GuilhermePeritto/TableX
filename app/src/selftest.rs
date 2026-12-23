@@ -91,6 +91,7 @@ pub fn probes() -> Vec<Box<dyn Probe>> {
     vec![
         Box::new(Monitors),
         Box::new(Video),
+        Box::new(FullSession),
         Box::new(Keyboard),
         Box::new(SystemSound),
         Box::new(Playback),
@@ -836,7 +837,7 @@ impl Probe for Video {
 
     fn run(&mut self, _ui: &dyn Prompt) -> Check {
         let codec = tablex_codec::supported_codecs()[0];
-        let (screens, source) = match crate::media::capture_source()
+        let (screens, source) = match crate::media::capture_source(false)
             .ok()
             .and_then(|mut c| grab_screens(&mut *c, codec))
         {
@@ -891,6 +892,54 @@ impl Probe for Video {
             name: self.name(),
             status: video_status(&runs, &pair),
             detail: parts.join(". "),
+        }
+    }
+}
+
+/// A whole session between two TableX on this computer: connection, request,
+/// encoding, network, decoding, end and reconnection. When this works and a
+/// real session does not, the problem is between the computers.
+struct FullSession;
+
+/// Slower than this the picture visibly stutters.
+const SESSION_MIN_FPS: f32 = 40.0;
+/// Capture → screen on one computer (the network adds its own time).
+const SESSION_BUDGET_MS: f32 = 30.0;
+
+fn session_verdict(r: &Result<crate::loopback::Outcome, String>) -> (Status, String) {
+    let o = match r {
+        Ok(o) => o,
+        Err(e) => return (Status::Falhou, e.clone()),
+    };
+    let slow = o.fps < SESSION_MIN_FPS || o.p95_ms > SESSION_BUDGET_MS;
+    let detail = format!(
+        "imagem em {:.0} ms, {:.0} fps, latência p50 {:.1} ms p95 {:.1} ms, quadros perdidos {}; encerrou e reconectou{}",
+        o.first_frame_ms,
+        o.fps,
+        o.p50_ms,
+        o.p95_ms,
+        o.lost,
+        if slow {
+            ". Lento: feche programas pesados ou reduza a qualidade"
+        } else {
+            ""
+        }
+    );
+    (if slow { Status::Aviso } else { Status::Ok }, detail)
+}
+
+impl Probe for FullSession {
+    fn name(&self) -> &'static str {
+        "Sessão completa"
+    }
+
+    fn run(&mut self, _ui: &dyn Prompt) -> Check {
+        let (status, detail) =
+            session_verdict(&crate::loopback::run(std::time::Duration::from_secs(3)));
+        Check {
+            name: self.name(),
+            status,
+            detail,
         }
     }
 }
@@ -1345,6 +1394,24 @@ mod tests {
             Status::Aviso
         );
         assert_eq!(video_status(&[fast_hw], &None), Status::Ok);
+    }
+
+    #[test]
+    fn session_verdicts() {
+        let outcome = |fps, p95_ms| {
+            Ok(crate::loopback::Outcome {
+                first_frame_ms: 200.0,
+                fps,
+                p50_ms: 8.0,
+                p95_ms,
+                lost: 0,
+            })
+        };
+        assert_eq!(session_verdict(&outcome(60.0, 12.0)).0, Status::Ok);
+        assert_eq!(session_verdict(&outcome(20.0, 12.0)).0, Status::Aviso);
+        assert_eq!(session_verdict(&outcome(60.0, 80.0)).0, Status::Aviso);
+        let failed = session_verdict(&Err("sem imagem".into()));
+        assert_eq!(failed, (Status::Falhou, "sem imagem".into()));
     }
 
     #[test]

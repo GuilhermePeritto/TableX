@@ -12,7 +12,7 @@ pub mod video;
 use serde::{Deserialize, Serialize};
 
 /// Bumped whenever a message changes incompatibly.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Default UDP port a peer listens on.
 pub const DEFAULT_PORT: u16 = 47_300;
@@ -277,6 +277,37 @@ pub enum InputEvent {
     ReleaseAll,
 }
 
+impl InputEvent {
+    /// Every number is finite (the event comes from the network, and a NaN
+    /// position must never reach the OS).
+    pub fn is_sane(&self) -> bool {
+        match self {
+            InputEvent::MouseAbs { x, y, .. } => x.is_finite() && y.is_finite(),
+            InputEvent::Scroll { dx, dy, .. } => dx.is_finite() && dy.is_finite(),
+            _ => true,
+        }
+    }
+}
+
+/// Drops every pointer position directly followed by a newer one. After a
+/// network stall the positions arrive all at once: only the last matters,
+/// and replaying the others would make the pointer lag. Clicks, keys and
+/// scrolls keep their order and the position they happened at.
+pub fn coalesce_pointer(events: &mut Vec<InputEvent>) {
+    let mut i = 0;
+    let mut kept = 0;
+    while i < events.len() {
+        let stale = matches!(events[i], InputEvent::MouseAbs { .. })
+            && matches!(events.get(i + 1), Some(InputEvent::MouseAbs { .. }));
+        if !stale {
+            events[kept] = events[i];
+            kept += 1;
+        }
+        i += 1;
+    }
+    events.truncate(kept);
+}
+
 /// An input event with a sequence number and the sender's timestamp (µs).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct InputPacket {
@@ -347,6 +378,46 @@ mod tests {
             let bytes = encode(&m).unwrap();
             assert_eq!(decode::<Control>(&bytes).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn stale_pointer_positions_are_dropped_in_order() {
+        let at = |x: f32| InputEvent::MouseAbs {
+            display_id: 1,
+            x,
+            y: 0.5,
+        };
+        let click = |down| InputEvent::Button {
+            button: MouseButton::Left,
+            down,
+        };
+        let mut ev = vec![
+            at(0.1),
+            at(0.2),
+            click(true),
+            at(0.3),
+            at(0.4),
+            click(false),
+        ];
+        coalesce_pointer(&mut ev);
+        // The press stays at 0.2 and the release at 0.4: a drag still works.
+        assert_eq!(ev, [at(0.2), click(true), at(0.4), click(false)]);
+        let mut none = vec![];
+        coalesce_pointer(&mut none);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn non_finite_input_is_refused() {
+        let at = |x| InputEvent::MouseAbs {
+            display_id: 0,
+            x,
+            y: 0.0,
+        };
+        assert!(at(0.5).is_sane());
+        assert!(!at(f32::NAN).is_sane());
+        assert!(!at(f32::INFINITY).is_sane());
+        assert!(InputEvent::ReleaseAll.is_sane());
     }
 
     #[test]

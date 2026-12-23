@@ -313,10 +313,146 @@ impl HotkeyDetector {
     }
 }
 
+/// Where a physical key event goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The switch hotkey: swallowed, never forwarded.
+    Hotkey,
+    /// Swallowed here and sent to the other machine.
+    Remote,
+    /// Left to this machine.
+    Local,
+    /// Swallowed and not sent anywhere.
+    Drop,
+}
+
+/// A key that repeats sends its next press within this time (the longest
+/// repeat delay macOS and Windows offer is ~2 s). Later than that, its
+/// release was missed (e.g. Win+L: the lock screen gets it) and the press is
+/// a new one.
+const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Decides where each key goes, keeping press and release on the same side:
+/// when the hotkey switches screens, its Ctrl+Alt+Shift are still held, and
+/// a release swallowed (or sent to the wrong machine) would leave them stuck.
+#[derive(Default)]
+pub struct KeyRouter {
+    hotkey: HotkeyDetector,
+    /// Keys whose press went to this machine / to the remote, and when they
+    /// last pressed or repeated.
+    local: Vec<(Hid, std::time::Instant)>,
+    remote: Vec<(Hid, std::time::Instant)>,
+}
+
+impl KeyRouter {
+    pub fn route(
+        &mut self,
+        hid: Hid,
+        down: bool,
+        grabbing: bool,
+        now: std::time::Instant,
+    ) -> Route {
+        fn take(list: &mut Vec<(Hid, std::time::Instant)>, hid: Hid) -> Option<std::time::Instant> {
+            let i = list.iter().position(|(h, _)| *h == hid)?;
+            Some(list.swap_remove(i).1)
+        }
+        if self.hotkey.feed(hid, down) {
+            return Route::Hotkey;
+        }
+        let by_focus = if grabbing {
+            Route::Remote
+        } else {
+            Route::Local
+        };
+        if hid == Hid::key(keymap::usage::CAPS_LOCK) {
+            return by_focus; // a toggle, not a held key
+        }
+        let (local, remote) = (take(&mut self.local, hid), take(&mut self.remote, hid));
+        if !down {
+            return match (local, remote) {
+                (Some(_), _) => Route::Local,
+                (None, Some(_)) => Route::Remote,
+                (None, None) => by_focus,
+            };
+        }
+        let repeats = |since: Option<std::time::Instant>| {
+            since.is_some_and(|t| now.saturating_duration_since(t) < REPEAT_WINDOW)
+        };
+        if repeats(local) {
+            self.local.push((hid, now));
+            return Route::Local;
+        }
+        if repeats(remote) && !grabbing {
+            // Still held after its screen was left: nobody gets the repeats.
+            self.remote.push((hid, now));
+            return Route::Drop;
+        }
+        if grabbing {
+            self.remote.push((hid, now));
+        } else {
+            self.local.push((hid, now));
+        }
+        by_focus
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use keymap::usage::*;
+    use std::time::{Duration, Instant};
+
+    /// Ctrl+Alt+Shift+F12 on this desktop brings the remote screen back: the
+    /// modifiers are released after the switch, and must be released *here*.
+    #[test]
+    fn hotkey_modifiers_do_not_stick_when_going_remote() {
+        let (mut r, t) = (KeyRouter::default(), Instant::now());
+        for m in [LEFT_CTRL, LEFT_ALT, LEFT_SHIFT] {
+            assert_eq!(r.route(Hid::key(m), true, false, t), Route::Local);
+        }
+        assert_eq!(r.route(Hid::key(F12), true, false, t), Route::Hotkey);
+        for m in [LEFT_CTRL, LEFT_ALT, LEFT_SHIFT] {
+            assert_eq!(r.route(Hid::key(m), false, true, t), Route::Local);
+        }
+        // The next press belongs to the remote.
+        assert_eq!(r.route(Hid::key(LEFT_CTRL), true, true, t), Route::Remote);
+    }
+
+    #[test]
+    fn hotkey_modifiers_do_not_leak_when_coming_back() {
+        let (mut r, t) = (KeyRouter::default(), Instant::now());
+        let ctrl = Hid::key(LEFT_CTRL);
+        assert_eq!(r.route(ctrl, true, true, t), Route::Remote);
+        // Focus is local now; the key is still held and repeating.
+        assert_eq!(r.route(ctrl, true, false, t), Route::Drop);
+        assert_eq!(r.route(ctrl, false, false, t), Route::Remote);
+        assert_eq!(r.route(ctrl, true, false, t), Route::Local);
+    }
+
+    #[test]
+    fn a_missed_release_does_not_keep_the_key_on_the_wrong_side() {
+        let (mut r, t) = (KeyRouter::default(), Instant::now());
+        let l = Hid::key(0x0F);
+        // Win+L: the lock screen gets the release of L.
+        assert_eq!(r.route(l, true, false, t), Route::Local);
+        let later = t + Duration::from_secs(10);
+        assert_eq!(r.route(l, true, true, later), Route::Remote);
+        assert_eq!(r.route(l, false, true, later), Route::Remote);
+        // Same the other way round: never lost for this machine.
+        assert_eq!(r.route(l, true, true, later), Route::Remote);
+        let later = later + Duration::from_secs(10);
+        assert_eq!(r.route(l, true, false, later), Route::Local);
+    }
+
+    #[test]
+    fn repeats_follow_the_first_press() {
+        let (mut r, t) = (KeyRouter::default(), Instant::now());
+        let a = Hid::key(0x04);
+        for i in 0..100 {
+            let at = t + Duration::from_millis(500 + i * 30);
+            assert_eq!(r.route(a, true, i > 50, at), Route::Local);
+        }
+    }
 
     #[test]
     fn keys_follow_the_window_in_front() {

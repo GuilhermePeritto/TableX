@@ -85,14 +85,18 @@ cargo test -p tablex snapshots -- --ignored   # PNGs em target/snapshots/
 
 ## Autoteste
 
-Os dois computadores precisam rodar a **mesma versão** (0.2.0 não conversa com 0.1.x;
-o app avisa para atualizar o outro lado).
+Os dois computadores precisam rodar a **mesma versão** (o protocolo mudou depois da
+0.3.0; o app avisa para atualizar o outro lado).
 
 Em Configurações, **Testar este computador** (ou `tablex selftest` no terminal)
-verifica monitores, vídeo, teclado, som do sistema, reprodução e microfone, e diz o
-que falha em cada computador (Ok / Aviso / Falha). O relatório fica salvo na pasta de
-dados do app, ao lado do `tablex.log`. Para o teste de Mac, rode pelo app
+verifica monitores, vídeo, uma sessão completa entre dois TableX no próprio
+computador (sem mexer no teclado, no mouse nem na área de transferência), teclado,
+som do sistema, reprodução e microfone, e diz o que falha em cada computador
+(Ok / Aviso / Falha). O relatório fica salvo na pasta de dados do app, ao lado do
+`tablex.log`. Para o teste de Mac, rode pelo app
 (`open -n -W dist/TableX.app --args selftest`), que é quem tem as permissões.
+
+Só a sessão completa, com fps e latência: `tablex bench --session --seconds 5`.
 
 ## Microfone TableX
 

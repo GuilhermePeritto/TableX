@@ -12,7 +12,7 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tablex_proto::audio::{AudioPacket, RATE};
 
-use crate::{AudioError, Resampler};
+use crate::{AudioError, DEFAULT_CHECK, DeviceHealth, Resampler};
 
 const TARGET_MS: usize = 20;
 const MAX_MS: usize = 60;
@@ -53,6 +53,12 @@ impl Buffer {
     }
 
     fn fill(&mut self, out: &mut [f32]) {
+        // A device that asks for more than the target at once (Bluetooth,
+        // large driver buffers) would underrun on every call.
+        if out.len() > self.target {
+            self.target = out.len();
+            self.max = self.max.max(out.len() * 2);
+        }
         if self.priming && self.samples.len() >= self.target {
             self.priming = false;
         }
@@ -76,6 +82,7 @@ pub struct Player {
     rate: u32,
     channels: usize,
     device: String,
+    health: Arc<DeviceHealth>,
     resampler: Mutex<Option<(u8, Resampler)>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -107,6 +114,8 @@ impl Player {
         let (tx, rx) = std::sync::mpsc::channel::<
             Result<(u32, usize, String, Arc<Mutex<Buffer>>), AudioError>,
         >();
+        let health = Arc::new(DeviceHealth::default());
+        let health2 = health.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -137,30 +146,48 @@ impl Player {
                     let buffer =
                         Arc::new(Mutex::new(Buffer::new(rate, channels, target_ms, max_ms)));
                     let b = buffer.clone();
+                    let (called, failed) = (health2.clone(), health2.clone());
                     let stream = device
                         .build_output_stream(
                             &config,
                             move |out: &mut [f32], _| {
+                                called.called();
                                 if let Ok(mut b) = b.lock() {
                                     b.fill(out);
                                 } else {
                                     out.fill(0.0);
                                 }
                             },
-                            |e| tracing::warn!("audio output: {e}"),
+                            move |e| {
+                                tracing::warn!("audio output: {e}");
+                                failed.fail();
+                            },
                             None,
                         )
                         .map_err(|e| AudioError::Os(e.to_string()))?;
                     stream.play().map_err(|e| AudioError::Os(e.to_string()))?;
+                    health2.called(); // opening may have taken seconds
                     let name = device.name().unwrap_or_default();
                     tracing::info!("audio output: {name} · {rate} Hz · {channels} ch");
                     Ok((stream, rate, channels, name, buffer))
                 })();
                 match opened {
                     Ok((stream, rate, channels, name, buffer)) => {
-                        let _ = tx.send(Ok((rate, channels, name, buffer)));
+                        let _ = tx.send(Ok((rate, channels, name.clone(), buffer)));
+                        let mut checked = std::time::Instant::now();
                         while !stop2.load(Ordering::Relaxed) {
                             std::thread::park_timeout(Duration::from_millis(200));
+                            // Playing on the default output: follow it when
+                            // the person plugs in or picks another one.
+                            if device_name.is_none() && checked.elapsed() >= DEFAULT_CHECK {
+                                checked = std::time::Instant::now();
+                                let now = cpal::default_host()
+                                    .default_output_device()
+                                    .and_then(|d| d.name().ok());
+                                if now.is_some_and(|n| n != name) {
+                                    health2.fail();
+                                }
+                            }
                         }
                         drop(stream);
                     }
@@ -178,6 +205,7 @@ impl Player {
             rate,
             channels,
             device,
+            health,
             resampler: Mutex::new(None),
             stop,
             thread: Some(thread),
@@ -193,6 +221,7 @@ impl Player {
             rate,
             channels,
             device: String::new(),
+            health: Arc::default(),
             resampler: Mutex::new(None),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -203,6 +232,12 @@ impl Player {
     /// Name of the output device it plays on.
     pub fn device_name(&self) -> String {
         self.device.clone()
+    }
+
+    /// The device still plays and, for the default output, is still the
+    /// default one. When false, drop this player and open another.
+    pub fn healthy(&self) -> bool {
+        self.health.ok()
     }
 
     /// Queues one received packet.
@@ -288,6 +323,30 @@ mod tests {
         b.fill(&mut big);
         assert_eq!(big, [0.0; 30]);
         assert_eq!(b.underruns, 1);
+    }
+
+    /// A device that asks for 32 ms at once, more than the 20 ms target.
+    #[test]
+    fn large_device_buffers_play_without_gaps() {
+        let mut b = Buffer::new(1000, 1, TARGET_MS, MAX_MS);
+        let mut out = [0.0f32; 32];
+        let mut silent = 0;
+        for i in 0..100 {
+            b.push(&[1.0; 32]);
+            b.fill(&mut out);
+            if i > 2 && out[0] == 0.0 {
+                silent += 1;
+            }
+        }
+        assert_eq!((silent, b.underruns), (0, 0));
+        // Even more than the 60 ms cap.
+        let mut out = [0.0f32; 80];
+        b.fill(&mut out);
+        for _ in 0..4 {
+            b.push(&[1.0; 80]);
+            b.fill(&mut out);
+        }
+        assert_eq!(out[0], 1.0);
     }
 
     #[test]

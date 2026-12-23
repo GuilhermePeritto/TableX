@@ -137,8 +137,8 @@ impl Shared {
                 .find(|(_, r)| contains(r, px, py))?;
             Some(Away {
                 display_id: *id,
-                x: px.clamp(r.x, r.x + r.w - 1.0),
-                y: py.clamp(r.y, r.y + r.h - 1.0),
+                x: inside(px, r.x, r.w),
+                y: inside(py, r.y, r.h),
             })
         })
     }
@@ -188,7 +188,7 @@ impl Shared {
                     .iter()
                     .find(|(id, _)| *id == a.display_id)
             })?;
-        let (x, y) = (x.clamp(r.x, r.x + r.w - 1.0), y.clamp(r.y, r.y + r.h - 1.0));
+        let (x, y) = (inside(x, r.x, r.w), inside(y, r.y, r.h));
         self.away = Some(Away {
             display_id: *id,
             x,
@@ -196,16 +196,16 @@ impl Shared {
         });
         Some(Step::Remote {
             display_id: *id,
-            nx: (x - r.x) / r.w,
-            ny: (y - r.y) / r.h,
+            nx: (x - r.x) / r.w.max(1.0),
+            ny: (y - r.y) / r.h.max(1.0),
         })
     }
 
     /// While dragging out of the video, keep sending the clamped edge.
     fn clamp_to(&self, i: usize, x: f32, y: f32) -> Option<(f32, f32)> {
         let v = self.views.get(i)?;
-        let cx = x.clamp(v.window.x, v.window.x + v.window.w - 1.0);
-        let cy = y.clamp(v.window.y, v.window.y + v.window.h - 1.0);
+        let cx = inside(x, v.window.x, v.window.w);
+        let cy = inside(y, v.window.y, v.window.h);
         let p = tablex_render::to_frame(
             (v.frame.0 as f64, v.frame.1 as f64),
             (v.window.w as f64, v.window.h as f64),
@@ -488,6 +488,12 @@ impl Drop for RemoteControl {
     }
 }
 
+/// `v` kept within `len` points from `start`. Never panics: a minimised window
+/// or a bad area from the remote is empty.
+fn inside(v: f32, start: f32, len: f32) -> f32 {
+    v.max(start).min((start + len - 1.0).max(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +609,16 @@ mod tests {
         assert_eq!(s.locate(900.0, 100.0), None, "letterbox");
         assert_eq!(s.locate(800.0, 220.0), None, "over the toolbar");
         assert_eq!(s.locate(50.0, 650.0), None, "outside the window");
+    }
+
+    /// `f32::clamp` panics on an empty range, and a minimised window is one.
+    #[test]
+    fn empty_areas_do_not_panic() {
+        assert_eq!(inside(50.0, 10.0, 0.0), 10.0);
+        assert_eq!(inside(50.0, 10.0, -5.0), 10.0);
+        assert_eq!(inside(f32::NAN, 10.0, 100.0), 10.0);
+        assert_eq!(inside(500.0, 10.0, 100.0), 109.0);
+        assert_eq!(inside(50.0, 10.0, 100.0), 50.0);
     }
 
     #[test]

@@ -237,6 +237,15 @@ impl ScreenCapturer for ScreenCaptureKit {
         Ok(())
     }
 
+    fn health(&self) -> Health {
+        use std::sync::atomic::Ordering::Relaxed;
+        match &self._output {
+            Some(o) if o.ivars().stopped_by_user.load(Relaxed) => Health::StoppedByUser,
+            Some(o) if o.ivars().interrupted.load(Relaxed) => Health::Interrupted,
+            _ => Health::Running,
+        }
+    }
+
     fn stop(&mut self) {
         if let Some(stream) = self.stream.take() {
             let (tx, rx) = mpsc::channel::<()>();
@@ -260,6 +269,8 @@ impl Drop for ScreenCaptureKit {
 pub struct OutputIvars {
     display_id: u32,
     on_frame: Mutex<Box<dyn FnMut(GpuFrame) + Send>>,
+    interrupted: std::sync::atomic::AtomicBool,
+    stopped_by_user: std::sync::atomic::AtomicBool,
 }
 
 define_class!(
@@ -287,20 +298,36 @@ define_class!(
     unsafe impl SCStreamDelegate for StreamOutput {
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-            tracing_stop(error);
+            self.stopped(error);
         }
     }
 );
 
-fn tracing_stop(error: &NSError) {
-    eprintln!("tablex: capture stopped: {}", error.localizedDescription());
-}
+/// SCStreamErrorUserStopped: "stop sharing" in the menu bar.
+const USER_STOPPED: isize = -3817;
 
 impl StreamOutput {
+    fn stopped(&self, error: &NSError) {
+        tracing::warn!(
+            "screen capture of display {} stopped: {} ({})",
+            self.ivars().display_id,
+            error.localizedDescription(),
+            error.code()
+        );
+        let flag = if error.code() == USER_STOPPED {
+            &self.ivars().stopped_by_user
+        } else {
+            &self.ivars().interrupted
+        };
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn new(display_id: u32, on_frame: Box<dyn FnMut(GpuFrame) + Send>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             display_id,
             on_frame: Mutex::new(on_frame),
+            interrupted: Default::default(),
+            stopped_by_user: Default::default(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -442,7 +469,7 @@ impl ScreenCapturer for TestPattern {
                     )
                 };
                 if status != 0 || pb.is_null() {
-                    eprintln!("tablex: CVPixelBufferCreate failed ({status})");
+                    tracing::error!("CVPixelBufferCreate failed ({status})");
                     return;
                 }
                 ring.push(unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(pb)) });

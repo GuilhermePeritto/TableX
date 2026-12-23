@@ -4,10 +4,10 @@
 //! Sharing:  capture → encode → FEC shards → datagrams
 //! Viewing:  datagrams → reassemble → decode → present
 //!
-//! Nothing is queued on the hot path: a captured frame that arrives while the
-//! encoder is busy is skipped. Decoded frames go to a present thread through a
-//! one-slot [`Mailbox`]: the screen never holds back decoding, and when it is
-//! slow only the newest frame is drawn.
+//! Nothing is queued on the hot path: captured and decoded frames are handed
+//! over through one-slot [`Mailbox`]es where the newest wins. A slow encoder or
+//! screen skips frames, but never the last one: what the screen shows when it
+//! stops changing always reaches the viewer.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tablex_capture::{GpuFrame, ScreenCapturer};
+use tablex_capture::{GpuFrame, Health, ScreenCapturer};
 use tablex_net::DatagramHandle;
 use tablex_net::fec::{FrameMeta, Output, Reassembler, Sharder};
 use tablex_proto::clock::{ClockSync, now_us};
@@ -24,6 +24,7 @@ use tablex_proto::{Control, StreamParams};
 use tablex_render::{Presenter, ViewControls};
 
 use crate::latency::{self, FrameTiming, Hysteresis, Window};
+use crate::rate::RateControl;
 use crate::summary::SessionSummary;
 
 /// Datagram payload size (fits a 1500-byte Ethernet MTU with QUIC overhead).
@@ -31,9 +32,10 @@ const DATAGRAM: usize = 1200;
 const FEC_PERCENT: usize = 20;
 
 /// Screen source: the real capturer, or the synthetic test pattern when
-/// `TABLEX_SYNTHETIC=1` (development without screen-recording permission).
-pub fn capture_source() -> anyhow::Result<Box<dyn ScreenCapturer>> {
-    if std::env::var_os("TABLEX_SYNTHETIC").is_some() {
+/// `TABLEX_SYNTHETIC=1` (development without screen-recording permission) or
+/// `synthetic` (sessions of the self-test and the tests).
+pub fn capture_source(synthetic: bool) -> anyhow::Result<Box<dyn ScreenCapturer>> {
+    if synthetic || std::env::var_os("TABLEX_SYNTHETIC").is_some() {
         if let Some(c) = tablex_capture::test_pattern() {
             return Ok(c);
         }
@@ -164,15 +166,95 @@ const MAX_SEND_BACKLOG: usize = 128 * 1024;
 
 pub struct Sharing {
     stop: Arc<AtomicBool>,
-    audio: Option<Box<dyn tablex_audio::SystemAudioCapture>>,
+    audio: Option<SharedAudio>,
     /// Reads the controller's datagrams (its microphone).
     receive: Option<tokio::task::JoinHandle<()>>,
-    capturers: Vec<Box<dyn ScreenCapturer>>,
+    captures: Captures,
     threads: Vec<JoinHandle<()>>,
     keyframe: HashMap<u32, Arc<AtomicBool>>,
 }
 
+/// The sound capture, shared with the thread that restarts it.
+type SharedAudio = Arc<Mutex<Box<dyn tablex_audio::SystemAudioCapture>>>;
+
+/// The running captures, shared with the thread that restarts them.
+type Captures = Arc<Mutex<Vec<Capture>>>;
+
+/// One display being captured into the encoder's slot.
+struct Capture {
+    capturer: Box<dyn ScreenCapturer>,
+    params: StreamParams,
+    slot: Arc<Mailbox<GpuFrame>>,
+    /// A restart failed: try again even though the capturer has nothing to say.
+    down: bool,
+}
+
+impl Capture {
+    fn start(&mut self) -> Result<(), tablex_capture::CaptureError> {
+        let slot = self.slot.clone();
+        self.capturer.start(
+            &self.params,
+            Box::new(move |frame| {
+                slot.put(frame);
+            }),
+        )
+    }
+
+    /// Restarts a capture the system interrupted. `Err` when the person ended
+    /// it from the system's own controls.
+    fn check(&mut self) -> Result<(), ()> {
+        match self.capturer.health() {
+            Health::StoppedByUser => return Err(()),
+            Health::Running if !self.down => return Ok(()),
+            _ => {}
+        }
+        let id = self.params.display_id;
+        match self.start() {
+            Ok(()) => {
+                self.down = false;
+                tracing::info!("capture of display {id} restarted");
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.down, true) {
+                    tracing::warn!("capture of display {id} could not restart: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How often the captures are checked.
+const CAPTURE_CHECK: Duration = Duration::from_millis(500);
+
+/// Keeps `captures` running until `stop`: the screen sleeping or a display
+/// change ends them, and the viewer would be left with a frozen picture.
+fn watch_captures(captures: &Mutex<Vec<Capture>>, stop: &AtomicBool, on_error: &OnError) {
+    let mut last = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+        if last.elapsed() < CAPTURE_CHECK {
+            continue;
+        }
+        let mut list = captures.lock().unwrap();
+        for c in list.iter_mut() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if c.check().is_err() {
+                on_error("A captura da tela foi encerrada pelo sistema a pedido do usuário".into());
+                return;
+            }
+        }
+        drop(list);
+        last = std::time::Instant::now();
+    }
+}
+
 impl Sharing {
+    /// `synthetic`: share the test pattern and a tone instead of this
+    /// machine's screen and sound.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         streams: &[StreamParams],
         out: DatagramHandle,
@@ -181,13 +263,14 @@ impl Sharing {
         share_audio: Arc<AtomicBool>,
         summary: Option<Arc<SessionSummary>>,
         on_audio_stalled: Arc<dyn Fn() + Send + Sync>,
+        synthetic: bool,
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut sharing = Sharing {
             audio: None,
             receive: None,
             stop: stop.clone(),
-            capturers: vec![],
+            captures: Default::default(),
             threads: vec![],
             keyframe: HashMap::new(),
         };
@@ -207,8 +290,14 @@ impl Sharing {
                 .keyframe
                 .insert(params.display_id, force_key.clone());
 
-            let (tx, rx) = mpsc::sync_channel::<GpuFrame>(1);
-            let mut capturer = capture_source()?;
+            let slot = Arc::new(Mailbox::<GpuFrame>::default());
+            let frames = slot.clone();
+            let mut capture = Capture {
+                capturer: capture_source(synthetic)?,
+                params: params.clone(),
+                slot,
+                down: false,
+            };
             let params_enc = params.clone();
             let out = out.clone();
             let on_error = on_error.clone();
@@ -218,9 +307,22 @@ impl Sharing {
                 .name(format!("tablex-encode-{index}"))
                 .spawn(move || {
                     let encoders = encoder_slots(&params_enc);
-                    if let Err(e) =
-                        encode_loop(index as u8, encoders, rx, &out, force_key, &stop, &*notice)
-                    {
+                    let next_frame = |wait| match frames.take_wait(wait) {
+                        Some(f) => NextFrame::Frame(f),
+                        None if frames.is_closed() => NextFrame::Closed,
+                        None => NextFrame::Nothing,
+                    };
+                    let result = encode_loop(
+                        index as u8,
+                        encoders,
+                        params_enc.bitrate_kbps,
+                        next_frame,
+                        &out,
+                        force_key,
+                        &stop,
+                        &*notice,
+                    );
+                    if let Err(e) = result {
                         if !out.is_closed() {
                             tracing::error!(
                                 "encoder for display {} stopped: {e}",
@@ -230,16 +332,16 @@ impl Sharing {
                         }
                     }
                 })?;
-            capturer.start(
-                params,
-                Box::new(move |frame| {
-                    // Encoder busy → skip this frame rather than queue it.
-                    let _ = tx.try_send(frame);
-                }),
-            )?;
-            sharing.capturers.push(capturer);
             sharing.threads.push(thread);
+            capture.start()?;
+            sharing.captures.lock().unwrap().push(capture);
         }
+        let (captures, stop_watch) = (sharing.captures.clone(), stop.clone());
+        sharing.threads.push(
+            std::thread::Builder::new()
+                .name("tablex-capture-watch".into())
+                .spawn(move || watch_captures(&captures, &stop_watch, &on_error))?,
+        );
         sharing.receive = mic_input(out.clone(), &control, summary.clone());
         sharing.audio = start_audio(
             out.clone(),
@@ -249,6 +351,7 @@ impl Sharing {
             on_audio_stalled,
             stop.clone(),
             &mut sharing.threads,
+            synthetic,
         );
         // Pointer shape for the viewer's local cursor (sent only on change).
         let stop_cursor = stop.clone();
@@ -296,13 +399,15 @@ impl Drop for Sharing {
         if let Some(r) = self.receive.take() {
             r.abort();
         }
-        if let Some(mut a) = self.audio.take() {
-            a.stop();
+        if let Some(a) = self.audio.take() {
+            a.lock().unwrap().stop();
         }
-        for c in &mut self.capturers {
-            c.stop();
+        let mut captures = self.captures.lock().unwrap();
+        for c in captures.iter_mut() {
+            c.capturer.stop();
         }
-        self.capturers.clear();
+        captures.clear();
+        drop(captures);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -317,6 +422,7 @@ const AUDIO_REPORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// `threads` one that logs what was captured and sent every [`AUDIO_REPORT`]
 /// (even when nothing arrives) and ends with `stop`; `on_stalled` is called
 /// once if a whole report window passes without any captured sound.
+#[allow(clippy::too_many_arguments)]
 fn start_audio(
     out: DatagramHandle,
     share: Arc<AtomicBool>,
@@ -325,10 +431,16 @@ fn start_audio(
     on_stalled: Arc<dyn Fn() + Send + Sync>,
     stop: Arc<AtomicBool>,
     threads: &mut Vec<JoinHandle<()>>,
-) -> Option<Box<dyn tablex_audio::SystemAudioCapture>> {
+    synthetic: bool,
+) -> Option<SharedAudio> {
     let chunks = Arc::new(AtomicU64::new(0));
     let sent = Arc::new(AtomicU64::new(0));
-    let started = tablex_audio::system_capture().and_then(|mut cap| {
+    let source = if synthetic {
+        Ok(tablex_audio::synthetic_capture())
+    } else {
+        tablex_audio::system_capture()
+    };
+    let started = source.and_then(|mut cap| {
         let mut framer = tablex_audio::Framer::new();
         let (chunks, sent) = (chunks.clone(), sent.clone());
         cap.start(Box::new(move |chunk| {
@@ -354,7 +466,7 @@ fn start_audio(
         Ok(cap)
     });
     let cap = match started {
-        Ok(cap) => cap,
+        Ok(cap) => Arc::new(Mutex::new(cap)),
         Err(e) => {
             tracing::warn!("audio capture unavailable: {e}");
             control(Control::Notice {
@@ -364,13 +476,22 @@ fn start_audio(
         }
     };
     let control = control.clone();
+    let recovering = cap.clone();
     let timer = std::thread::Builder::new()
         .name("tablex-audio-report".into())
         .spawn(move || {
             let mut since = std::time::Instant::now();
+            let mut checked = since;
             let mut told = false;
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
+                if checked.elapsed() >= Duration::from_secs(2) {
+                    let mut cap = recovering.lock().unwrap();
+                    if !stop.load(Ordering::Relaxed) {
+                        cap.recover();
+                    }
+                    checked = std::time::Instant::now();
+                }
                 if since.elapsed() < AUDIO_REPORT {
                     continue;
                 }
@@ -414,7 +535,8 @@ fn audio_receiver(
         .name("tablex-audio-in".into())
         .spawn(move || {
             let mut player: Option<tablex_audio::Player> = None;
-            let mut failed = false;
+            let mut tried: Option<std::time::Instant> = None;
+            let mut told = false;
             let (mut received, mut since) = (0u64, std::time::Instant::now());
             let mut last_seq: Option<u16> = None;
             let mut gaps = 0u64;
@@ -429,7 +551,7 @@ fn audio_receiver(
                     s.audio_received.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(prev) = last_seq {
-                    gaps += u64::from(packet.seq.wrapping_sub(prev).saturating_sub(1));
+                    gaps += seq_gap(prev, packet.seq);
                 }
                 last_seq = Some(packet.seq);
                 if !play.load(Ordering::Relaxed) {
@@ -438,14 +560,24 @@ fn audio_receiver(
                     }
                     continue;
                 }
-                if player.is_none() && !failed {
+                // Headset unplugged, or another output picked: move there.
+                if player.as_ref().is_some_and(|p| !p.healthy()) {
+                    tracing::info!("audio output changed or stopped; opening it again");
+                    player = None;
+                    retry_now(&mut tried);
+                }
+                if player.is_none() && tried.is_none_or(|t| t.elapsed() >= DEVICE_RETRY) {
                     match tablex_audio::Player::start() {
-                        Ok(p) => player = Some(p),
-                        Err(e) => {
-                            tracing::warn!("audio output unavailable: {e}");
-                            failed = true;
+                        Ok(p) => {
+                            player = Some(p);
+                            told = false;
                         }
+                        Err(e) if !std::mem::replace(&mut told, true) => {
+                            tracing::warn!("audio output unavailable: {e}");
+                        }
+                        Err(_) => {}
                     }
+                    tried = Some(std::time::Instant::now());
                 }
                 if let Some(p) = &player {
                     p.push(&packet);
@@ -469,9 +601,17 @@ fn audio_receiver(
 /// TableX driver, or BlackHole meanwhile (plan B). Meeting apps on the Mac
 /// pick the matching input as their microphone.
 const MIC_OUTPUTS: [&str; 2] = [tablex_audio::driver::DEVICE_NAME, "BlackHole 2ch"];
-/// A missing microphone device is looked for again this often (the driver
-/// may be installed during the session).
-const MIC_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+/// A missing sound device is looked for again this often (a headset plugged
+/// in, or the microphone driver installed, during the session).
+const DEVICE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A device just failed: opens it again right away, unless it was opened
+/// moments ago (one that keeps failing would be reopened without a pause).
+fn retry_now(tried: &mut Option<std::time::Instant>) {
+    if tried.is_some_and(|t| t.elapsed() >= DEVICE_RETRY) {
+        *tried = None;
+    }
+}
 
 /// The sharer's receive loop (same pattern as [`Viewing::start`]'s): the
 /// controller's microphone packets go to [`mic_receiver`]. `None` off a
@@ -495,7 +635,7 @@ fn mic_input(
 /// Plays the controller's microphone into the first of [`MIC_OUTPUTS`] there
 /// is, on its own thread (ends when the receive loop drops its sender). If
 /// none is there the controller is told once, and they are looked for again
-/// every [`MIC_RETRY`].
+/// every [`DEVICE_RETRY`].
 fn mic_receiver(
     control: Arc<dyn Fn(Control) + Send + Sync>,
     summary: Option<Arc<SessionSummary>>,
@@ -519,10 +659,13 @@ fn mic_receiver(
                     s.mic_received.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(prev) = last_seq {
-                    gaps += mic_gap(prev, packet.seq);
+                    gaps += seq_gap(prev, packet.seq);
                 }
                 last_seq = Some(packet.seq);
-                if player.is_none() && tried.is_none_or(|t| t.elapsed() >= MIC_RETRY) {
+                if player.as_ref().is_some_and(|p| !p.healthy()) {
+                    player = None; // the driver was reinstalled or restarted
+                }
+                if player.is_none() && tried.is_none_or(|t| t.elapsed() >= DEVICE_RETRY) {
                     tried = Some(std::time::Instant::now());
                     // Only the first attempt is logged in detail.
                     player = open_mic_output(!told);
@@ -554,8 +697,9 @@ fn mic_receiver(
 }
 
 /// Packets lost between `prev` and `seq`. A big jump means the sender
-/// restarted its count (not 5 minutes of loss): nothing counted.
-fn mic_gap(prev: u16, seq: u16) -> u64 {
+/// restarted its count, or a late packet (not 5 minutes of loss): nothing
+/// counted.
+fn seq_gap(prev: u16, seq: u16) -> u64 {
     let missing = seq.wrapping_sub(prev).saturating_sub(1);
     if missing < 1000 {
         u64::from(missing)
@@ -582,7 +726,7 @@ fn open_mic_output(log: bool) -> Option<tablex_audio::Player> {
     if log {
         tracing::warn!(
             "mic: no microphone output (TableX or BlackHole 2ch) on this Mac; looking again every {} s",
-            MIC_RETRY.as_secs()
+            DEVICE_RETRY.as_secs()
         );
     }
     None
@@ -624,13 +768,24 @@ fn mic_sender(
             let mut capture: Option<tablex_audio::MicCapture> = None;
             let mut told = false;
             let mut want = on;
+            let mut tried: Option<std::time::Instant> = None;
+            let mut reported = std::time::Instant::now();
             // One framer for the session: its seq keeps counting across
             // mute/unmute, so the Mac does not take the restart for losses.
             let framer = Arc::new(Mutex::new(tablex_audio::Framer::with_kind(
                 tablex_proto::audio::Kind::Mic,
             )));
             loop {
-                if want && capture.is_none() {
+                if capture.as_ref().is_some_and(|c| !c.healthy()) {
+                    tracing::info!("mic: device changed or stopped; opening it again");
+                    if let Some(mut c) = capture.take() {
+                        c.stop();
+                    }
+                    retry_now(&mut tried);
+                }
+                let due = tried.is_none_or(|t| t.elapsed() >= DEVICE_RETRY);
+                if want && capture.is_none() && due {
+                    tried = Some(std::time::Instant::now());
                     let framer = framer.clone();
                     let (out, sent, summary) = (out.clone(), sent.clone(), summary.clone());
                     match tablex_audio::MicCapture::start(Box::new(move |chunk| {
@@ -654,11 +809,11 @@ fn mic_sender(
                             capture = Some(c);
                         }
                         Err(e) => {
-                            tracing::warn!("mic: capture unavailable: {e}");
-                            if let Some(text) = mic_notice(&e, cfg!(target_os = "windows"))
-                                && !std::mem::replace(&mut told, true)
-                            {
-                                on_notice(text);
+                            if !std::mem::replace(&mut told, true) {
+                                tracing::warn!("mic: capture unavailable: {e}");
+                                if let Some(text) = mic_notice(&e, cfg!(target_os = "windows")) {
+                                    on_notice(text);
+                                }
                             }
                         }
                     }
@@ -666,12 +821,18 @@ fn mic_sender(
                     c.stop();
                     tracing::info!("mic: muted");
                 }
-                match rx.recv_timeout(AUDIO_REPORT) {
-                    Ok(w) => want = w,
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(w) => {
+                        want = w;
+                        tried = None; // turned on by hand: try right away
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let n = sent.swap(0, Ordering::Relaxed);
-                        if capture.is_some() {
-                            tracing::info!("mic: sent {n} packets in 10 s");
+                        if reported.elapsed() >= AUDIO_REPORT {
+                            reported = std::time::Instant::now();
+                            let n = sent.swap(0, Ordering::Relaxed);
+                            if capture.is_some() {
+                                tracing::info!("mic: sent {n} packets in 10 s");
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -721,7 +882,12 @@ struct EncoderSlot {
     name: String,
     hardware: bool,
     open: OpenEncoder,
+    /// An encoder that worked for this long before failing is opened again
+    /// before giving up on it (the GPU was reset, the computer slept).
+    steady: Duration,
 }
+
+const STEADY: Duration = Duration::from_secs(5);
 
 const SOFTWARE_NOTICE: &str = "Vídeo em modo alternativo (software): pode perder fluidez";
 
@@ -732,10 +898,24 @@ fn encoder_slots(params: &StreamParams) -> Vec<EncoderSlot> {
         .into_iter()
         .map(|candidate| {
             let params = params.clone();
+            let (name, hardware) = (candidate.name.clone(), candidate.hardware);
+            let mut first = Some(candidate);
             EncoderSlot {
-                name: candidate.name.clone(),
-                hardware: candidate.hardware,
-                open: Box::new(move || tablex_codec::open_candidate(&candidate, &params)),
+                name: name.clone(),
+                hardware,
+                // A candidate opens only once: list them again after that.
+                open: Box::new(move || {
+                    let candidate = first
+                        .take()
+                        .or_else(|| {
+                            tablex_codec::encoder_candidates(&params)
+                                .into_iter()
+                                .find(|c| c.name == name && c.hardware == hardware)
+                        })
+                        .ok_or(tablex_codec::CodecError::NoHardware(params.codec))?;
+                    tablex_codec::open_candidate(&candidate, &params)
+                }),
+                steady: STEADY,
             }
         })
         .collect()
@@ -779,14 +959,26 @@ fn encode_10us(capture_us: u64, now_us: u64) -> u16 {
     (now_us.saturating_sub(capture_us) / 10).min(u16::MAX as u64) as u16
 }
 
+/// What [`encode_loop`] gets when it asks for a frame.
+enum NextFrame {
+    Frame(GpuFrame),
+    /// None within the wait.
+    Nothing,
+    /// No more frames will come.
+    Closed,
+}
+
 /// Encodes captured frames and sends them as FEC-protected datagrams. An
-/// encoder that fails mid-session is replaced by the next one in `encoders`
-/// (its first frame is a keyframe, so the viewer recovers by itself); only
-/// running out of encoders ends the loop with an error.
+/// encoder that fails mid-session is opened again if it had been working, or
+/// replaced by the next one in `encoders` (its first frame is a keyframe, so
+/// the viewer recovers by itself); only running out of encoders ends the loop
+/// with an error.
+#[allow(clippy::too_many_arguments)]
 fn encode_loop(
     stream_id: u8,
     mut encoders: Vec<EncoderSlot>,
-    frames: mpsc::Receiver<GpuFrame>,
+    bitrate_kbps: u32,
+    mut next_frame: impl FnMut(Duration) -> NextFrame,
     out: &dyn VideoOut,
     force_key: Arc<AtomicBool>,
     stop: &AtomicBool,
@@ -796,50 +988,76 @@ fn encode_loop(
     let mut told_software = false;
     let (mut encoder, mut current) =
         open_next(&mut encoders, &mut next, None, control, &mut told_software)?;
+    let mut opened = std::time::Instant::now();
+    let mut rate = RateControl::new(bitrate_kbps, now_us());
     let mut sharder = Sharder::new(DATAGRAM, FEC_PERCENT);
     // Start from the clock (ms), not 0: datagrams of a previous session still
     // in flight carry lower ids and are discarded as old by the viewer.
     let mut frame_id = (now_us() / 1000) as u32;
-    // Capturers only deliver frames when the screen changes. A keyframe asked
-    // for while the screen is static is made from the last captured image.
+    // Capturers only deliver frames when the screen changes, so the last
+    // image is kept: it answers a keyframe request while the screen is
+    // static, and it still goes out if the network was busy when it came.
     let mut last: Option<GpuFrame> = None;
+    // `last` was not sent yet.
+    let mut pending = false;
+    // This encoder's next frame must be a keyframe (nobody asked: it is new).
+    let mut fresh = true;
     loop {
         if stop.load(Ordering::Relaxed) || out.is_closed() {
             return Ok(());
         }
-        let frame = match frames.recv_timeout(std::time::Duration::from_millis(20)) {
-            Ok(f) => {
-                last = Some(f.clone());
-                f
+        let wait = Duration::from_millis(if pending { 2 } else { 20 });
+        match next_frame(wait) {
+            NextFrame::Frame(f) => {
+                last = Some(f);
+                pending = true;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                match &last {
-                    Some(l) if force_key.load(Ordering::Relaxed) => {
-                        let mut f = l.clone();
-                        f.capture_us = now_us(); // unchanged image, shown now
-                        f
-                    }
-                    _ => continue,
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-        };
-        // The network has not drained the previous frames yet: sending more
-        // would only queue stale video. Skip this one (nothing references it).
-        if out.backlog() > MAX_SEND_BACKLOG {
+            NextFrame::Closed if !pending => return Ok(()),
+            NextFrame::Closed | NextFrame::Nothing => {}
+        }
+        if !pending && !fresh && !force_key.load(Ordering::Relaxed) {
             continue;
         }
-        let key = force_key.swap(false, Ordering::Relaxed);
-        let encoded = match encoder.encode(frame, key) {
+        let Some(mut frame) = last.clone() else {
+            continue;
+        };
+        // The network has not drained the previous frames yet: sending more
+        // would only queue stale video. Hold this one (nothing references it)
+        // until there is room or a newer one replaces it.
+        if out.backlog() > MAX_SEND_BACKLOG {
+            if let Some(kbps) = rate.blocked(now_us()) {
+                tracing::info!("video: network busy, bitrate down to {kbps} kbit/s");
+                encoder.set_bitrate(kbps);
+            }
+            continue;
+        }
+        if !pending {
+            frame.capture_us = now_us(); // unchanged image, shown now
+        }
+        pending = false;
+        // Read and cleared in one step: a request arriving now is not lost.
+        let asked = force_key.swap(false, Ordering::Relaxed);
+        let change = if asked && !fresh {
+            rate.lost(now_us()) // a viewer already watching lost frames
+        } else {
+            rate.sent(now_us())
+        };
+        if let Some(kbps) = change {
+            tracing::info!("video: bitrate now {kbps} kbit/s");
+            encoder.set_bitrate(kbps);
+        }
+        let encoded = match encoder.encode(frame, asked || fresh) {
             Ok(encoded) => encoded,
             Err(e) => {
                 let failed = encoders[current].name.clone();
-                let following = encoders
-                    .get(next)
-                    .map_or("nenhum", |e| e.name.as_str())
-                    .to_string();
-                tracing::warn!("encoder {failed} falhou: {e}; trocando para {following}");
                 drop(encoder);
+                if opened.elapsed() >= encoders[current].steady {
+                    tracing::warn!("encoder {failed} falhou: {e}; abrindo de novo");
+                    next = current;
+                } else {
+                    let following = encoders.get(next).map_or("nenhum", |e| e.name.as_str());
+                    tracing::warn!("encoder {failed} falhou: {e}; trocando para {following}");
+                }
                 (encoder, current) = open_next(
                     &mut encoders,
                     &mut next,
@@ -847,12 +1065,20 @@ fn encode_loop(
                     control,
                     &mut told_software,
                 )?;
-                // The new encoder knows nothing of the old references; a
-                // static screen gets it from `last` right away.
-                force_key.store(true, Ordering::Relaxed);
+                opened = std::time::Instant::now();
+                if rate.kbps() != bitrate_kbps {
+                    encoder.set_bitrate(rate.kbps());
+                }
+                // The new encoder knows nothing of the old references, and
+                // the image that failed was not sent.
+                fresh = true;
+                pending = true;
                 continue;
             }
         };
+        if !encoded.is_empty() {
+            fresh = false;
+        }
         for encoded in encoded {
             let meta = FrameMeta {
                 stream_id,
@@ -1208,10 +1434,11 @@ impl Viewing {
             threads.push(present);
         }
 
-        let ids: Vec<u32> = streams.iter().map(|s| s.display_id).collect();
         let stop_rx = stop.clone();
         let receive = tokio::spawn(async move {
-            let mut reasm: Vec<Reassembler> = ids.iter().map(|_| Reassembler::default()).collect();
+            // One per viewer that opened (never more streams than windows).
+            let mut reasm: Vec<Reassembler> =
+                senders.iter().map(|_| Reassembler::default()).collect();
             let lost = |i: usize, frames: u32, senders: &[mpsc::Sender<Received>]| {
                 stats.lost(frames);
                 if let Some(s) = &summary {
@@ -1246,7 +1473,7 @@ impl Viewing {
                 let Some(&stream) = d.first() else { continue };
                 let i = stream as usize;
                 if i >= reasm.len() {
-                    continue; // not a video shard (audio/input arrive in later phases)
+                    continue; // not a video shard
                 }
                 for out in reasm[i].push(&d) {
                     match out {
@@ -1345,12 +1572,12 @@ mod tests {
     }
 
     #[test]
-    fn mic_gaps_ignore_a_restarted_count() {
-        assert_eq!(mic_gap(10, 11), 0);
-        assert_eq!(mic_gap(10, 14), 3);
-        assert_eq!(mic_gap(u16::MAX, 1), 1);
+    fn sequence_gaps_ignore_a_restarted_count() {
+        assert_eq!(seq_gap(10, 11), 0);
+        assert_eq!(seq_gap(10, 14), 3);
+        assert_eq!(seq_gap(u16::MAX, 1), 1);
         // Sender restarted at 0 after seq 30 000: not 35 000 losses.
-        assert_eq!(mic_gap(30_000, 0), 0);
+        assert_eq!(seq_gap(30_000, 0), 0);
     }
 
     #[test]
@@ -1370,18 +1597,24 @@ mod tests {
 
     /// Collects what the encode loop sends instead of a network connection.
     #[derive(Default)]
-    struct Collector(Mutex<Vec<bytes::Bytes>>);
+    struct Collector {
+        sent: Mutex<Vec<bytes::Bytes>>,
+        /// The network refuses this many frames before it drains.
+        busy: std::sync::atomic::AtomicUsize,
+    }
 
     impl VideoOut for Collector {
         fn send(&self, d: bytes::Bytes) -> anyhow::Result<()> {
-            self.0.lock().unwrap().push(d);
+            self.sent.lock().unwrap().push(d);
             Ok(())
         }
         fn is_closed(&self) -> bool {
             false
         }
         fn backlog(&self) -> usize {
-            0
+            let left = self.busy.load(Ordering::Relaxed);
+            self.busy.store(left.saturating_sub(1), Ordering::Relaxed);
+            if left > 0 { MAX_SEND_BACKLOG + 1 } else { 0 }
         }
     }
 
@@ -1419,6 +1652,7 @@ mod tests {
             open: Box::new(move || {
                 Ok(Box::new(FakeEncoder { calls: 0, fail_on }) as Box<dyn Encoder>)
             }),
+            steady: STEADY,
         }
     }
 
@@ -1439,17 +1673,34 @@ mod tests {
         encoders: Vec<EncoderSlot>,
         count: u64,
     ) -> (Vec<(u64, bool)>, Vec<String>, anyhow::Result<()>) {
+        run_on(Collector::default(), encoders, count)
+    }
+
+    /// Frames from a queue, for loops fed by the tests.
+    fn queued(rx: mpsc::Receiver<GpuFrame>) -> impl FnMut(Duration) -> NextFrame {
+        move |wait| match rx.recv_timeout(wait) {
+            Ok(f) => NextFrame::Frame(f),
+            Err(mpsc::RecvTimeoutError::Timeout) => NextFrame::Nothing,
+            Err(mpsc::RecvTimeoutError::Disconnected) => NextFrame::Closed,
+        }
+    }
+
+    fn run_on(
+        out: Collector,
+        encoders: Vec<EncoderSlot>,
+        count: u64,
+    ) -> (Vec<(u64, bool)>, Vec<String>, anyhow::Result<()>) {
         let (tx, rx) = mpsc::sync_channel(count as usize);
         for t in 1..=count {
             tx.send(frame(t)).unwrap();
         }
         drop(tx);
-        let out = Collector::default();
         let notices = Mutex::new(Vec::new());
         let result = encode_loop(
             0,
             encoders,
-            rx,
+            50_000,
+            queued(rx),
             &out,
             Arc::new(AtomicBool::new(true)),
             &AtomicBool::new(false),
@@ -1461,7 +1712,7 @@ mod tests {
         );
         let mut reasm = Reassembler::default();
         let frames = out
-            .0
+            .sent
             .lock()
             .unwrap()
             .iter()
@@ -1511,10 +1762,115 @@ mod tests {
             name: "quebrado".into(),
             hardware: true,
             open: Box::new(|| Err(CodecError::Os("no device".into()))),
+            steady: STEADY,
         };
         let (frames, notices, result) = run(vec![broken, slot("sw", false, None)], 2);
         result.unwrap();
         assert_eq!(frames, [(1, true), (2, false)]);
         assert_eq!(notices.len(), 1);
+    }
+
+    /// The network was busy when the last image came: it must still go out,
+    /// or the viewer shows an old screen until something changes again.
+    #[test]
+    fn the_last_frame_survives_a_busy_network() {
+        let out = Collector {
+            busy: 5.into(),
+            ..Default::default()
+        };
+        let (frames, _, result) = run_on(out, vec![slot("sw", false, None)], 3);
+        result.unwrap();
+        assert_eq!(frames, [(3, true)], "only the newest, and never lost");
+    }
+
+    /// Same for the image an encoder died on, with a static screen after it.
+    #[test]
+    fn the_frame_an_encoder_died_on_is_sent_by_the_next() {
+        let (frames, _, result) = run(vec![slot("hw", true, Some(1)), slot("sw", false, None)], 1);
+        result.unwrap();
+        assert_eq!(frames, [(1, true)]);
+    }
+
+    /// The Mac has a single encoder: after sleep its session is invalid and
+    /// must be opened again instead of ending the sharing.
+    #[test]
+    fn an_encoder_that_was_working_is_opened_again() {
+        let mut only = slot("VideoToolbox", true, Some(3));
+        only.steady = Duration::ZERO;
+        let (frames, notices, result) = run(vec![only], 5);
+        result.unwrap();
+        assert_eq!(frames, [(1, true), (2, false), (4, true), (5, false)]);
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    /// Always in the state the test puts it in; counts its starts.
+    struct FakeCapturer {
+        health: Arc<Mutex<Health>>,
+        starts: Arc<AtomicU64>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl ScreenCapturer for FakeCapturer {
+        fn displays(&self) -> Result<Vec<tablex_proto::DisplayInfo>, tablex_capture::CaptureError> {
+            Ok(vec![])
+        }
+        fn start(
+            &mut self,
+            _: &StreamParams,
+            mut on_frame: Box<dyn FnMut(GpuFrame) + Send>,
+        ) -> Result<(), tablex_capture::CaptureError> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            *self.health.lock().unwrap() = Health::Running;
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(tablex_capture::CaptureError::NoSuchDisplay(1));
+            }
+            on_frame(frame(7));
+            Ok(())
+        }
+        fn stop(&mut self) {}
+        fn health(&self) -> Health {
+            *self.health.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn an_interrupted_capture_comes_back() {
+        let health = Arc::new(Mutex::new(Health::Running));
+        let starts = Arc::new(AtomicU64::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let mut c = Capture {
+            capturer: Box::new(FakeCapturer {
+                health: health.clone(),
+                starts: starts.clone(),
+                fail: fail.clone(),
+            }),
+            params: StreamParams {
+                display_id: 1,
+                codec: tablex_proto::VideoCodec::H264,
+                width: 16,
+                height: 16,
+                fps: 60,
+                bitrate_kbps: 1_000,
+                local_monitor: None,
+                area: None,
+            },
+            slot: Arc::default(),
+            down: false,
+        };
+        let started = || starts.load(Ordering::Relaxed);
+        assert!(c.check().is_ok());
+        assert_eq!(started(), 0, "running: left alone");
+        // The screen slept; the first restarts fail (display still gone).
+        *health.lock().unwrap() = Health::Interrupted;
+        assert!(c.check().is_ok() && c.check().is_ok());
+        assert_eq!(started(), 2, "keeps trying");
+        fail.store(false, Ordering::Relaxed);
+        assert!(c.check().is_ok() && c.check().is_ok());
+        assert_eq!(started(), 3, "back, and left alone again");
+        assert!(c.slot.take_wait(Duration::ZERO).is_some());
+        // Ended from the menu bar: respected.
+        *health.lock().unwrap() = Health::StoppedByUser;
+        assert!(c.check().is_err());
+        assert_eq!(started(), 3);
     }
 }

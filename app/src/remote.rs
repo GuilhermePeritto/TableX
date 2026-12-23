@@ -41,12 +41,20 @@ impl Injection {
             .name("tablex-inject".into())
             .spawn(move || {
                 let mut log = InjectLog::default();
+                let mut batch = Vec::new();
                 loop {
                     match rx.recv_timeout(Duration::from_secs(2)) {
-                        Ok(ev) => {
-                            log.count(&ev);
-                            if let Err(e) = injector.inject(ev) {
-                                tracing::warn!("inject: {e}");
+                        Ok(first) => {
+                            // Whatever piled up during a network stall or a
+                            // slow OS call: jump to where the pointer is now.
+                            batch.push(first);
+                            batch.extend(rx.try_iter());
+                            tablex_proto::coalesce_pointer(&mut batch);
+                            for ev in batch.drain(..) {
+                                log.count(&ev);
+                                if let Err(e) = injector.inject(ev) {
+                                    tracing::warn!("inject: {e}");
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}

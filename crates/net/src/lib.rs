@@ -60,7 +60,13 @@ pub enum NetError {
 }
 
 /// Control messages waiting to be written before the peer counts as stuck.
-const SEND_QUEUE: usize = 256;
+const SEND_QUEUE: usize = 4096;
+/// Bulk content (clipboard images) goes out in pieces of this size, spaced
+/// by about one round trip, so it never fills the network queues that
+/// keyboard, mouse and video share.
+const BULK_CHUNK: usize = 64 * 1024;
+const BULK_PAUSE_MIN: Duration = Duration::from_millis(4);
+const BULK_PAUSE_MAX: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct Peer {
@@ -167,6 +173,11 @@ pub struct Link {
     conn: Connection,
     /// Writer task input: framed messages. Sending never waits on the peer.
     out: mpsc::Sender<Vec<u8>>,
+    /// Newest pointer position kept back while the queue is filling up.
+    held_pointer: Option<Vec<u8>>,
+    /// Bulk writer input (encoded messages), see [`Link::send_bulk`].
+    /// `None` cancels the one in progress.
+    bulk: mpsc::UnboundedSender<Option<Vec<u8>>>,
     /// Reader task output. Receiving from a channel is cancel-safe, so
     /// `recv` can sit in a `select!` without ever losing half a message.
     incoming: mpsc::Receiver<Result<Control, NetError>>,
@@ -185,10 +196,13 @@ impl Link {
             }
         });
         let (in_tx, incoming) = mpsc::channel(64);
+        let (bulk, bulk_rx) = mpsc::unbounded_channel();
+        tokio::spawn(write_bulk(conn.clone(), bulk_rx));
+        tokio::spawn(read_bulk(conn.clone(), in_tx.clone(), max_message.clone()));
         let max = max_message.clone();
         tokio::spawn(async move {
             loop {
-                let msg = read_message(&mut recv, max.load(Ordering::Relaxed)).await;
+                let msg = read_message(&mut recv, &max).await;
                 let failed = msg.is_err();
                 if in_tx.send(msg).await.is_err() || failed {
                     break;
@@ -198,6 +212,8 @@ impl Link {
         Self {
             conn,
             out,
+            held_pointer: None,
+            bulk,
             incoming,
             max_message,
         }
@@ -231,10 +247,53 @@ impl Link {
         let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&len.to_le_bytes());
         frame.extend_from_slice(&body);
+        // The network stalled: pointer positions must not take the room of
+        // keys and clicks (a lost key release leaves the key stuck). Only the
+        // newest is kept, and goes out ahead of whatever comes next.
+        let pointer = matches!(
+            msg,
+            Control::Input(tablex_proto::InputEvent::MouseAbs { .. })
+        );
+        if pointer && self.out.capacity() < SEND_QUEUE / 2 {
+            self.held_pointer = Some(frame);
+            return Ok(());
+        }
+        let held = self.held_pointer.take();
+        if let Some(held) = held.filter(|_| !pointer) {
+            self.queue(held)?;
+        }
+        self.queue(frame)
+    }
+
+    fn queue(&self, frame: Vec<u8>) -> Result<(), NetError> {
         self.out.try_send(frame).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => NetError::Congested,
             mpsc::error::TrySendError::Closed(_) => NetError::Closed,
         })
+    }
+
+    /// Queues a large message on a stream of its own, behind everything
+    /// else: a clipboard image must not hold back keys and clicks. If several
+    /// are waiting only the newest is sent. Delivered by [`Link::recv`]; the
+    /// other side ignores it when it is over its limit.
+    pub fn send_bulk(&self, msg: &Control) -> Result<(), NetError> {
+        let body = tablex_proto::encode(msg)?;
+        self.bulk.send(Some(body)).map_err(|_| NetError::Closed)
+    }
+
+    /// Sends clipboard content. Small content (nearly all text) stays in
+    /// order with the keys, so a Ctrl+V right after pastes it; it also
+    /// cancels an older image still on its way, which would replace it.
+    pub async fn send_clipboard(&mut self, msg: &Control) -> Result<(), NetError> {
+        let small = match msg {
+            Control::Clipboard(tablex_proto::ClipboardData::Text(t)) => t.len() <= BULK_CHUNK,
+            _ => false,
+        };
+        if !small {
+            return self.send_bulk(msg);
+        }
+        self.bulk.send(None).map_err(|_| NetError::Closed)?;
+        self.send(msg).await
     }
 
     /// Next control message. Cancel-safe.
@@ -290,11 +349,81 @@ impl DatagramHandle {
     }
 }
 
-async fn read_message(recv: &mut RecvStream, max: usize) -> Result<Control, NetError> {
+/// Sends bulk messages one at a time (each on its own stream, so the other
+/// side gets them in order), skipping to the newest one waiting.
+async fn write_bulk(conn: Connection, mut rx: mpsc::UnboundedReceiver<Option<Vec<u8>>>) {
+    let mut next = rx.recv().await;
+    while let Some(mut item) = next {
+        while let Ok(newer) = rx.try_recv() {
+            item = newer;
+        }
+        let Some(body) = item else {
+            next = rx.recv().await;
+            continue;
+        };
+        let Ok(mut stream) = conn.open_uni().await else {
+            return;
+        };
+        let _ = stream.set_priority(-1);
+        let send = async {
+            for chunk in body.chunks(BULK_CHUNK) {
+                if stream.write_all(chunk).await.is_err() {
+                    break; // refused by the other side, or the link is gone
+                }
+                let pause = conn.rtt().clamp(BULK_PAUSE_MIN, BULK_PAUSE_MAX);
+                tokio::time::sleep(pause).await;
+            }
+            let _ = stream.finish();
+            let _ = stream.stopped().await;
+        };
+        let newer = tokio::select! {
+            () = send => None,
+            newer = rx.recv() => Some(newer),
+        };
+        next = match newer {
+            // Something newer was copied: this one is worth nothing now.
+            Some(newer) => {
+                let _ = stream.reset(0u32.into());
+                newer
+            }
+            None => rx.recv().await,
+        };
+    }
+}
+
+/// Receives bulk messages. Only clipboard content may come this way, and a
+/// bad or oversized one is dropped without ending the connection.
+async fn read_bulk(
+    conn: Connection,
+    out: mpsc::Sender<Result<Control, NetError>>,
+    max: Arc<AtomicUsize>,
+) {
+    while let Ok(mut stream) = conn.accept_uni().await {
+        let body = match stream.read_to_end(max.load(Ordering::Relaxed)).await {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::warn!("clipboard content from the other side ignored: {e}");
+                continue;
+            }
+        };
+        match tablex_proto::decode::<Control>(&body) {
+            Ok(msg @ Control::Clipboard(_)) => {
+                if out.send(Ok(msg)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(_) => tracing::warn!("unexpected bulk message ignored"),
+            Err(e) => tracing::warn!("malformed bulk message ignored: {e}"),
+        }
+    }
+}
+
+async fn read_message(recv: &mut RecvStream, max: &AtomicUsize) -> Result<Control, NetError> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > max {
+    // Read now, not when the wait began: the limit rises when a session starts.
+    if len > max.load(Ordering::Relaxed) {
         return Err(NetError::TooLarge(len));
     }
     let mut body = vec![0u8; len];

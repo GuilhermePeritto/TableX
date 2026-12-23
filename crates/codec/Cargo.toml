@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tracing.workspace = true
 tablex-proto.workspace = true
 
 tablex-capture.workspace = true

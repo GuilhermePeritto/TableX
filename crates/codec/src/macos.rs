@@ -67,7 +67,7 @@ fn set_prop(session: &CFType, key: &CFString, value: &CFType) {
     if status != 0 {
         // -12900 = property not supported by this encoder (e.g. in low-latency mode).
         if status != -12900 {
-            eprintln!("tablex: VideoToolbox property {key} rejected ({status})");
+            tracing::warn!("VideoToolbox property {key} rejected ({status})");
         }
     }
 }
@@ -168,7 +168,7 @@ impl VideoToolboxEncoder {
                 session = Some(unsafe { CFRetained::from_raw(NonNull::new_unchecked(out)) });
                 break;
             }
-            eprintln!("tablex: VTCompressionSessionCreate(low_latency={low_latency}) = {status}");
+            tracing::warn!("VTCompressionSessionCreate(low_latency={low_latency}) = {status}");
         }
         let session = session.ok_or(CodecError::NoHardware(params.codec))?;
 
@@ -584,8 +584,16 @@ impl Decoder for VideoToolboxDecoder {
                 ptr::null_mut(),
             )
         };
-        check(status, "VTDecompressionSessionDecodeFrame")?;
-        check(self.ctx.status, "decode")?;
+        let decoded = check(status, "VTDecompressionSessionDecodeFrame")
+            .and_then(|()| check(self.ctx.status, "decode"));
+        if let Err(e) = decoded {
+            // The session may be gone for good (sleep, GPU reset): the next
+            // keyframe opens a new one instead of failing forever.
+            if let Some(s) = self.session.take() {
+                unsafe { s.invalidate() };
+            }
+            return Err(e);
+        }
         let Some(image) = self.ctx.out.take() else {
             return Ok(None);
         };

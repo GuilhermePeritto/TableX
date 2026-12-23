@@ -60,6 +60,16 @@ pub enum NativeSurface {
 // GPU handles are retained/AddRef'd and safe to hand to the encoder thread.
 unsafe impl Send for GpuFrame {}
 
+/// Whether a started capture is still delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Running,
+    /// The system ended it (screen slept, display changed): start it again.
+    Interrupted,
+    /// The person ended it from the system's own controls: do not restart.
+    StoppedByUser,
+}
+
 pub trait ScreenCapturer: Send {
     fn displays(&self) -> Result<Vec<DisplayInfo>, CaptureError>;
     /// Starts capturing `params.display_id`, scaled on the GPU to
@@ -72,6 +82,10 @@ pub trait ScreenCapturer: Send {
         on_frame: Box<dyn FnMut(GpuFrame) + Send>,
     ) -> Result<(), CaptureError>;
     fn stop(&mut self);
+    /// Polled about twice a second while capturing.
+    fn health(&self) -> Health {
+        Health::Running
+    }
 }
 
 /// The capturer for the current OS.

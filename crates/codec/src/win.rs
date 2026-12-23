@@ -176,7 +176,7 @@ unsafe impl Sync for Activate {}
 /// Hardware encoders of the desktop's GPU first, then software ones.
 pub fn encoder_candidates(codec: VideoCodec) -> Vec<EncoderCandidate> {
     if let Err(e) = startup() {
-        eprintln!("[tablex-codec] Media Foundation unavailable: {e}");
+        tracing::warn!("Media Foundation unavailable: {e}");
         return Vec::new();
     }
     let hardware = hardware_encoders(codec).into_iter().map(|a| (a, true));
@@ -486,8 +486,9 @@ impl Mft {
                 if Instant::now() >= deadline {
                     // The MFT buffers more than expected: stop waiting for
                     // it; its outputs are collected as they come.
-                    eprintln!(
-                        "tablex: media transform holds frames back; not waiting for its output"
+                    tracing::warn!(
+                        "{} holds frames back; not waiting for its output",
+                        self.name
                     );
                     self.pipelined = true;
                     break;

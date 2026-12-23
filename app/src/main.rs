@@ -6,9 +6,11 @@
 mod bench;
 mod control;
 mod latency;
+mod loopback;
 mod media;
 mod peer;
 mod permissions;
+mod rate;
 mod remote;
 mod screens;
 mod selftest;
@@ -27,6 +29,7 @@ fn main() -> anyhow::Result<()> {
         );
     }
     init_logging();
+    log_panics();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("bench") {
@@ -71,6 +74,17 @@ fn main() -> anyhow::Result<()> {
         }
     }
     ui::run(handle, settings)
+}
+
+/// The release build aborts on panic: without this, a crash leaves nothing in
+/// the log to tell what happened.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        tracing::error!("panic na thread {}: {info}", thread.name().unwrap_or("?"));
+        default(info);
+    }));
 }
 
 /// Logs to the terminal and to `tablex.log` in the data folder (overwritten

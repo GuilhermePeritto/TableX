@@ -576,7 +576,7 @@ impl ScreenCapturer for DesktopDuplication {
                             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                             Err(e) => {
                                 // Mode change, UAC/secure desktop, fullscreen app switch…
-                                tracing_like(&format!("duplication lost ({e}), reopening"));
+                                tracing::warn!("duplication lost ({e}), reopening");
                                 drop(dup);
                                 loop {
                                     if stop.load(Ordering::Relaxed) {
@@ -610,7 +610,7 @@ impl ScreenCapturer for DesktopDuplication {
                                     if direct.is_ok() {
                                         return direct;
                                     }
-                                    tracing_like("video processor rejects the desktop surface; copying it first");
+                                    tracing::info!("video processor rejects the desktop surface; copying it first");
                                     copy_mode = true;
                                 }
                                 let fresh = copy.as_ref().is_none_or(|c| {
@@ -643,7 +643,7 @@ impl ScreenCapturer for DesktopDuplication {
                                     keepalive: None,
                                 },
                             }),
-                            Some(Err(e)) => tracing_like(&format!("convert: {e}")),
+                            Some(Err(e)) => tracing::warn!("convert: {e}"),
                             None => {}
                         }
                     }
@@ -665,11 +665,6 @@ impl Drop for DesktopDuplication {
     fn drop(&mut self) {
         ScreenCapturer::stop(self);
     }
-}
-
-/// This crate has no logger dependency; errors go to stderr.
-fn tracing_like(msg: &str) {
-    eprintln!("[tablex-capture] {msg}");
 }
 
 // ------------------------------------------------------------ test pattern
@@ -837,7 +832,7 @@ impl ScreenCapturer for TestPattern {
                                     keepalive: None,
                                 },
                             }),
-                            Err(e) => tracing_like(&format!("test pattern: {e}")),
+                            Err(e) => tracing::warn!("test pattern: {e}"),
                         }
                         n += 1;
                         let next = start + interval * n;

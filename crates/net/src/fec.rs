@@ -10,7 +10,16 @@ use reed_solomon_erasure::galois_8::ReedSolomon;
 use tablex_proto::video::{HEADER_LEN, ShardHeader};
 
 /// Data shards per FEC block (data + parity must stay ≤ 255 in GF(2^8)).
-const MAX_DATA_PER_BLOCK: usize = 200;
+///
+/// Kept small on purpose: building the code for a block size costs its cube
+/// (0.5 ms for 64 shards, 15 ms for 200) the first time each size appears,
+/// i.e. exactly when the screen starts changing a lot, and encoding costs its
+/// square. Blocks are interleaved on the wire, so a burst of losses is still
+/// spread over all of them.
+const MAX_DATA_PER_BLOCK: usize = 64;
+/// With one parity shard, losing two datagrams of a small frame (most are)
+/// would already cost a keyframe.
+const MIN_PARITY: usize = 2;
 
 #[derive(Default)]
 struct CodecCache(HashMap<(usize, usize), ReedSolomon>);
@@ -57,21 +66,24 @@ impl Sharder {
     /// Returns the datagrams for one frame, data shards first in each block.
     pub fn shard(&mut self, meta: &FrameMeta, frame: &[u8]) -> Vec<Bytes> {
         let total_data = frame.len().div_ceil(self.shard_size).max(1);
-        let block_count = total_data.div_ceil(MAX_DATA_PER_BLOCK);
+        // Larger blocks only when a frame would not fit in 255 of them.
+        let per_block = MAX_DATA_PER_BLOCK.max(total_data.div_ceil(255)).min(200);
+        let block_count = total_data.div_ceil(per_block);
         assert!(
             block_count <= u8::MAX as usize,
             "frame too large: {} bytes",
             frame.len()
         );
-        let block_bytes = MAX_DATA_PER_BLOCK * self.shard_size;
-        let mut out = Vec::with_capacity(total_data * (100 + self.fec_percent) / 100 + block_count);
+        let block_bytes = per_block * self.shard_size;
+        let min_parity = if self.fec_percent == 0 { 1 } else { MIN_PARITY };
+        let mut blocks: Vec<std::vec::IntoIter<Bytes>> = Vec::with_capacity(block_count);
 
         for (block_index, chunk) in frame.chunks(block_bytes).enumerate().chain(
             // An empty frame still produces one (empty) block.
             (frame.is_empty()).then_some((0, &frame[..0])),
         ) {
             let data = chunk.len().div_ceil(self.shard_size).max(1);
-            let parity = (data * self.fec_percent).div_ceil(100).max(1);
+            let parity = (data * self.fec_percent).div_ceil(100).max(min_parity);
             let mut shards: Vec<Vec<u8>> = (0..data + parity)
                 .map(|i| {
                     let mut s = vec![0u8; self.shard_size];
@@ -88,6 +100,7 @@ impl Sharder {
                 .encode(&mut shards)
                 .expect("encode");
 
+            let mut block = Vec::with_capacity(data + parity);
             for (i, payload) in shards.into_iter().enumerate() {
                 let header = ShardHeader {
                     stream_id: meta.stream_id,
@@ -107,10 +120,19 @@ impl Sharder {
                 header.write(&mut h);
                 buf.put_slice(&h);
                 buf.put_slice(&payload);
-                out.push(buf.freeze());
+                block.push(buf.freeze());
+            }
+            blocks.push(block.into_iter());
+        }
+        // One shard of each block in turn.
+        let mut out = Vec::with_capacity(blocks.iter().map(|b| b.len()).sum());
+        loop {
+            let before = out.len();
+            out.extend(blocks.iter_mut().filter_map(Iterator::next));
+            if out.len() == before {
+                return out;
             }
         }
-        out
     }
 }
 
@@ -185,7 +207,10 @@ impl Reassembler {
             return vec![]; // late shard of a frame already delivered or abandoned
         }
         let total = h.data_shards as usize + h.parity_shards as usize;
+        // Every block has parity: a header without it is not ours (and
+        // Reed-Solomon has no code for it).
         if h.data_shards == 0
+            || h.parity_shards == 0
             || total > 255
             || h.shard_index as usize >= total
             || h.block_index >= h.block_count
@@ -225,11 +250,14 @@ impl Reassembler {
             return vec![];
         }
         let parity = total - block.data;
-        if self
-            .codecs
-            .get(block.data, parity)
-            .reconstruct_data(&mut block.shards)
-            .is_err()
+        // Usual case, nothing lost: no code needed.
+        let complete = block.shards[..block.data].iter().all(Option::is_some);
+        if !complete
+            && self
+                .codecs
+                .get(block.data, parity)
+                .reconstruct_data(&mut block.shards)
+                .is_err()
         {
             return vec![];
         }
@@ -387,6 +415,39 @@ mod tests {
         assert_eq!(got[0].data, data);
     }
 
+    /// Wi-Fi loses datagrams in bursts, not one here and there.
+    #[test]
+    fn recovers_from_a_burst() {
+        let data = frame(600_000, 7);
+        let shards = Sharder::new(1200, 20).shard(&meta(0, true), &data);
+        for start in (0..shards.len() - 80).step_by(37) {
+            let mut r = Reassembler::default();
+            let kept = shards[..start].iter().chain(&shards[start + 80..]);
+            let got = frames(kept.flat_map(|d| r.push(d)).collect());
+            assert_eq!(got.len(), 1, "burst at {start}");
+            assert_eq!(got[0].data, data);
+        }
+        // A small frame, two datagrams lost.
+        let data = frame(4_000, 7);
+        let shards = Sharder::new(1200, 20).shard(&meta(0, true), &data);
+        let mut r = Reassembler::default();
+        let got = frames(shards[2..].iter().flat_map(|d| r.push(d)).collect());
+        assert_eq!(got[0].data, data);
+    }
+
+    /// Large blocks stall the video for ~15 ms at each new frame size.
+    #[test]
+    fn blocks_stay_small() {
+        for len in [100, 90_000, 234_000, 3_000_000] {
+            for d in Sharder::new(1200, 20).shard(&meta(0, true), &frame(len, 1)) {
+                assert!(ShardHeader::read(&d).unwrap().data_shards <= 64);
+            }
+        }
+        // Absurdly large, but it must not panic (abort) either.
+        let huge = Sharder::new(1200, 20).shard(&meta(0, true), &vec![0; 30_000_000]);
+        assert!(!huge.is_empty());
+    }
+
     #[test]
     fn reports_unrecoverable_loss_and_skips_old_frame() {
         let mut s = Sharder::new(1200, 10);
@@ -435,6 +496,41 @@ mod tests {
         let mut r = Reassembler::default();
         assert!(r.push(&[1, 2, 3]).is_empty());
         assert!(r.push(&[0u8; 100]).is_empty());
+    }
+
+    /// Corrupted or hostile shards never panic (the release build aborts on
+    /// panic: it would take the whole app down).
+    #[test]
+    fn mutated_shards_never_panic() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut s = Sharder::new(200, 20);
+        let mut r = Reassembler::default();
+        for id in 0..400u32 {
+            for d in s.shard(&meta(id, id % 10 == 0), &frame(900, id as u8)) {
+                let mut d = d.to_vec();
+                for _ in 0..next() % 3 {
+                    let i = (next() % HEADER_LEN as u64) as usize;
+                    d[i] = next() as u8;
+                }
+                d.truncate(d.len() - (next() % 4 == 0) as usize * (next() % 150) as usize);
+                r.push_at(&d, id as u64 * 1_000);
+            }
+            r.expire(id as u64 * 1_000, 40_000);
+        }
+    }
+
+    #[test]
+    fn shard_without_parity_is_ignored() {
+        let mut s = Sharder::new(1200, 20);
+        let mut d = s.shard(&meta(1, true), &frame(100, 1)).remove(0).to_vec();
+        d[10..12].copy_from_slice(&0u16.to_le_bytes());
+        assert!(Reassembler::default().push(&d).is_empty());
     }
 
     #[test]

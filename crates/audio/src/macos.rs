@@ -3,9 +3,9 @@
 //! excluded. A 2×2 px, 1 fps video stream is required by the API: it gets an
 //! output of its own that drops the frames, so no frame goes unhandled.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
@@ -114,7 +114,13 @@ fn describe(a: &AudioStreamBasicDescription) -> String {
     )
 }
 
+type SharedSink = Arc<Mutex<Box<dyn FnMut(PcmChunk) + Send>>>;
+
 pub struct ScreenAudio {
+    /// Set while started: where the sound goes, also after a restart.
+    sink: Option<SharedSink>,
+    /// The last restart failed (logged once).
+    failing: bool,
     stream: Option<Retained<SCStream>>,
     _output: Option<Retained<AudioOutput>>,
     _queue: Option<DispatchRetained<DispatchQueue>>,
@@ -126,6 +132,8 @@ unsafe impl Send for ScreenAudio {}
 impl ScreenAudio {
     pub fn new() -> Self {
         Self {
+            sink: None,
+            failing: false,
             stream: None,
             _output: None,
             _queue: None,
@@ -171,10 +179,8 @@ unsafe fn objc2_core_graphics_main() -> u32 {
     unsafe { CGMainDisplayID() }
 }
 
-impl SystemAudioCapture for ScreenAudio {
-    fn start(&mut self, on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Result<(), AudioError> {
-        self.stop();
-        reset_diagnostics();
+impl ScreenAudio {
+    fn open(&mut self, sink: SharedSink) -> Result<(), AudioError> {
         let display = main_display()?;
         let config = unsafe { SCStreamConfiguration::new() };
         unsafe {
@@ -201,7 +207,7 @@ impl SystemAudioCapture for ScreenAudio {
                 &NSArray::new(),
             )
         };
-        let output = AudioOutput::new(on_chunk);
+        let output = AudioOutput::new(sink);
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
@@ -248,7 +254,7 @@ impl SystemAudioCapture for ScreenAudio {
         Ok(())
     }
 
-    fn stop(&mut self) {
+    fn close(&mut self) {
         if let Some(stream) = self.stream.take() {
             let (tx, rx) = mpsc::channel::<()>();
             let done = RcBlock::new(move |_: *mut NSError| {
@@ -262,6 +268,43 @@ impl SystemAudioCapture for ScreenAudio {
     }
 }
 
+impl SystemAudioCapture for ScreenAudio {
+    fn start(&mut self, on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Result<(), AudioError> {
+        self.stop();
+        reset_diagnostics();
+        let sink: SharedSink = Arc::new(Mutex::new(on_chunk));
+        self.open(sink.clone())?;
+        self.sink = Some(sink);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.sink = None;
+        self.close();
+    }
+
+    fn recover(&mut self) {
+        let Some(sink) = self.sink.clone() else {
+            return;
+        };
+        let running = self
+            ._output
+            .as_ref()
+            .is_some_and(|o| !o.ivars().stopped.load(Ordering::Relaxed));
+        if running {
+            return;
+        }
+        self.close();
+        match self.open(sink) {
+            Ok(()) => self.failing = false,
+            Err(e) if !std::mem::replace(&mut self.failing, true) => {
+                tracing::warn!("audio capture could not restart: {e}");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 impl Drop for ScreenAudio {
     fn drop(&mut self) {
         self.stop();
@@ -269,7 +312,8 @@ impl Drop for ScreenAudio {
 }
 
 pub struct OutputIvars {
-    on_chunk: Mutex<Box<dyn FnMut(PcmChunk) + Send>>,
+    on_chunk: SharedSink,
+    stopped: AtomicBool,
 }
 
 define_class!(
@@ -299,14 +343,16 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         unsafe fn did_stop(&self, _stream: &SCStream, error: &NSError) {
             tracing::warn!("audio capture stopped: {}", error.localizedDescription());
+            self.ivars().stopped.store(true, Ordering::Relaxed);
         }
     }
 );
 
 impl AudioOutput {
-    fn new(on_chunk: Box<dyn FnMut(PcmChunk) + Send>) -> Retained<Self> {
+    fn new(on_chunk: SharedSink) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
-            on_chunk: Mutex::new(on_chunk),
+            on_chunk,
+            stopped: AtomicBool::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }

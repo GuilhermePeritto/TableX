@@ -37,7 +37,9 @@ const WHEEL_DELTA: f32 = 120.0;
 struct HookState {
     grab: GrabSwitch,
     sink: Sink,
-    hotkey: HotkeyDetector,
+    router: KeyRouter,
+    /// The press of AltGr's fake Left Ctrl was left to this machine.
+    fake_ctrl_local: bool,
 }
 
 /// Hook procedures get no context pointer: the (single) grabber lives here.
@@ -81,27 +83,44 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let grabbing = st.grab.wants_keys(foreground);
     // AltGr sends a fake Left Ctrl (scancode 0x21D) before Right Alt: the
     // remote's own AltGr handling must not see an extra Ctrl.
-    if kb.scanCode & 0x200 != 0 {
-        return if grabbing { LRESULT(1) } else { next() };
-    }
     let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+    if kb.scanCode & 0x200 != 0 {
+        // Its release stays on the side of its press, like any other key.
+        let local = if down {
+            st.fake_ctrl_local || !grabbing // repeats follow the press
+        } else {
+            std::mem::take(&mut st.fake_ctrl_local) || !grabbing
+        };
+        if down {
+            st.fake_ctrl_local = local;
+        }
+        return if local { next() } else { LRESULT(1) };
+    }
     let extended = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
     let Some(hid) = keymap::from_windows(kb.scanCode as u16, extended, kb.vkCode as u16) else {
         stats::bump(&stats::KEYS_UNMAPPED);
         return if grabbing { LRESULT(1) } else { next() };
     };
-    if st.hotkey.feed(hid, down) {
-        (st.sink)(LocalInput::Hotkey);
-        return LRESULT(1);
+    match st
+        .router
+        .route(hid, down, grabbing, std::time::Instant::now())
+    {
+        Route::Hotkey => {
+            (st.sink)(LocalInput::Hotkey);
+            LRESULT(1)
+        }
+        Route::Remote => {
+            stats::bump(&stats::KEYS_GRABBED);
+            (st.sink)(LocalInput::Key { hid, down });
+            LRESULT(1) // swallowed: Win key, Alt+Tab, etc. go remote only
+        }
+        Route::Local => {
+            stats::bump(&stats::KEYS_PASSED);
+            drop(guard);
+            next()
+        }
+        Route::Drop => LRESULT(1),
     }
-    if grabbing {
-        stats::bump(&stats::KEYS_GRABBED);
-        (st.sink)(LocalInput::Key { hid, down });
-        return LRESULT(1); // swallowed: Win key, Alt+Tab, etc. go remote only
-    }
-    stats::bump(&stats::KEYS_PASSED);
-    drop(guard);
-    next()
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -222,7 +241,8 @@ impl InputGrabber for HookGrabber {
         *HOOK.lock().unwrap() = Some(HookState {
             grab,
             sink,
-            hotkey: HotkeyDetector::default(),
+            router: KeyRouter::default(),
+            fake_ctrl_local: false,
         });
         let (tx, rx) = std::sync::mpsc::channel::<Result<u32, InputError>>();
         let thread = std::thread::Builder::new()

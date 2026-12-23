@@ -197,7 +197,7 @@ pub fn trusted(prompt: bool) -> bool {
 struct TapState {
     grab: GrabSwitch,
     sink: Sink,
-    hotkey: HotkeyDetector,
+    router: KeyRouter,
     port: CFMachPortRef,
     /// Mouse capture currently applied (cursor detached from the mouse).
     mouse_captured: bool,
@@ -318,17 +318,21 @@ extern "C" fn tap_callback(
             stats::bump(&stats::KEYS_UNMAPPED);
             return if grabbing { ptr::null_mut() } else { event };
         };
-        if st.hotkey.feed(hid, down) {
-            (st.sink)(LocalInput::Hotkey);
-            return ptr::null_mut();
-        }
-        if grabbing {
-            stats::bump(&stats::KEYS_GRABBED);
-            (st.sink)(LocalInput::Key { hid, down });
-            ptr::null_mut() // swallowed: the local machine never sees it
-        } else {
-            stats::bump(&stats::KEYS_PASSED);
-            event
+        match st.router.route(hid, down, grabbing, Instant::now()) {
+            Route::Hotkey => {
+                (st.sink)(LocalInput::Hotkey);
+                ptr::null_mut()
+            }
+            Route::Remote => {
+                stats::bump(&stats::KEYS_GRABBED);
+                (st.sink)(LocalInput::Key { hid, down });
+                ptr::null_mut() // swallowed: the local machine never sees it
+            }
+            Route::Local => {
+                stats::bump(&stats::KEYS_PASSED);
+                event
+            }
+            Route::Drop => ptr::null_mut(),
         }
     };
     unsafe {
@@ -443,7 +447,7 @@ impl InputGrabber for EventTapGrabber {
                 let state = Box::into_raw(Box::new(TapState {
                     grab,
                     sink,
-                    hotkey: HotkeyDetector::default(),
+                    router: KeyRouter::default(),
                     port: ptr::null_mut(),
                     mouse_captured: false,
                 }));
