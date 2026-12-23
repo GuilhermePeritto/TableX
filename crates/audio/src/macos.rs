@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
@@ -121,6 +121,8 @@ pub struct ScreenAudio {
     sink: Option<SharedSink>,
     /// The last restart failed (logged once).
     failing: bool,
+    /// Restarts in a row that brought no sound.
+    silent_restarts: u32,
     stream: Option<Retained<SCStream>>,
     _output: Option<Retained<AudioOutput>>,
     _queue: Option<DispatchRetained<DispatchQueue>>,
@@ -134,11 +136,19 @@ impl ScreenAudio {
         Self {
             sink: None,
             failing: false,
+            silent_restarts: 0,
             stream: None,
             _output: None,
             _queue: None,
         }
     }
+}
+
+/// How long without a single buffer (silence is delivered too) means the
+/// stream is dead. macOS says nothing when its sound service restarts, e.g.
+/// after installing the TableX microphone. Longer after each useless restart.
+fn silence_limit(silent_restarts: u32) -> Duration {
+    Duration::from_secs(3 << silent_restarts.min(4))
 }
 
 fn err(e: &NSError) -> AudioError {
@@ -291,8 +301,17 @@ impl SystemAudioCapture for ScreenAudio {
             ._output
             .as_ref()
             .is_some_and(|o| !o.ivars().stopped.load(Ordering::Relaxed));
-        if running {
-            return;
+        if running && let Some(o) = &self._output {
+            let heard = *o.ivars().heard.lock().unwrap();
+            if heard.is_some() {
+                self.silent_restarts = 0;
+            }
+            let quiet = heard.unwrap_or(o.ivars().opened).elapsed();
+            if quiet < silence_limit(self.silent_restarts) {
+                return;
+            }
+            self.silent_restarts += 1;
+            tracing::warn!("audio capture went quiet; opening it again");
         }
         self.close();
         match self.open(sink) {
@@ -314,6 +333,9 @@ impl Drop for ScreenAudio {
 pub struct OutputIvars {
     on_chunk: SharedSink,
     stopped: AtomicBool,
+    opened: Instant,
+    /// When the last buffer arrived.
+    heard: Mutex<Option<Instant>>,
 }
 
 define_class!(
@@ -334,6 +356,7 @@ define_class!(
         ) {
             // Screen frames only keep the stream going: dropped.
             if kind == SCStreamOutputType::Audio {
+                *self.ivars().heard.lock().unwrap() = Some(Instant::now());
                 self.handle(sample);
             }
         }
@@ -353,6 +376,8 @@ impl AudioOutput {
         let this = Self::alloc().set_ivars(OutputIvars {
             on_chunk,
             stopped: AtomicBool::new(false),
+            opened: Instant::now(),
+            heard: Mutex::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -500,6 +525,39 @@ unsafe fn interleaved_f32(sample: &CMSampleBuffer) -> Result<(Vec<f32>, u32), Dr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_capture_is_retried_less_and_less() {
+        let secs: Vec<u64> = (0..7).map(|n| silence_limit(n).as_secs()).collect();
+        assert_eq!(secs, [3, 6, 12, 24, 48, 48, 48]);
+    }
+
+    /// The sound service restarted: the stream goes quiet without an error.
+    #[test]
+    #[ignore = "needs Screen Recording permission (makes no sound)"]
+    fn a_capture_gone_quiet_comes_back() {
+        let count = Arc::new(AtomicU64::new(0));
+        let c2 = count.clone();
+        let mut cap = ScreenAudio::new();
+        cap.start(Box::new(move |_| {
+            c2.fetch_add(1, Ordering::Relaxed);
+        }))
+        .expect("start");
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(count.load(Ordering::Relaxed) > 0, "silence is delivered");
+        // Stopped behind its back, as good as dead.
+        unsafe {
+            cap.stream
+                .as_ref()
+                .unwrap()
+                .stopCaptureWithCompletionHandler(None)
+        };
+        std::thread::sleep(Duration::from_secs(4));
+        cap.recover();
+        count.store(0, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(count.load(Ordering::Relaxed) > 0, "still quiet");
+    }
 
     #[test]
     #[ignore = "needs Screen Recording permission and something playing"]

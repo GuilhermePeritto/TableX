@@ -516,36 +516,46 @@ impl App {
 
     /// Ctrl+Alt+Shift+F12: switch between the remote screen and this one.
     fn toggle_kvm(&mut self, ctx: &egui::Context) {
-        let Some(first) = self.viewers.first() else {
-            return;
-        };
         if self.kvm_local {
-            self.kvm_local = false;
-            for v in &self.viewers {
-                v.window.set_minimized(false);
-            }
-            first.window.focus();
-            if self.settings.start_fullscreen || self.viewers.len() > 1 {
-                self.set_fullscreen_all(true);
-            }
+            self.show_remote();
         } else {
-            self.kvm_local = true;
-            for v in &self.viewers {
-                v.window.set_fullscreen(false);
-                v.window.set_minimized(true);
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.show_local(ctx);
         }
     }
 
-    /// Brings the remote screen back (from the session window).
-    fn show_remote(&mut self) {
-        if let Some(first) = self.viewers.first() {
-            self.kvm_local = false;
-            for v in &self.viewers {
-                v.window.set_minimized(false);
-            }
-            first.window.focus();
+    /// Minimizes the remote screens: this computer's own desktop is back,
+    /// with the session (and its sound and microphone) still on.
+    pub(super) fn show_local(&mut self, ctx: &egui::Context) {
+        if self.viewers.is_empty() {
+            return;
+        }
+        self.kvm_local = true;
+        for v in &self.viewers {
+            v.window.set_fullscreen(false);
+            v.window.set_minimized(true);
+        }
+        // The session window has the way back ("Mostrar tela remota").
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::Minimized(false),
+        );
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
+
+    /// Brings the remote screens back.
+    pub(super) fn show_remote(&mut self) {
+        if self.viewers.is_empty() {
+            return;
+        }
+        let was_local = std::mem::take(&mut self.kvm_local);
+        for v in &self.viewers {
+            v.window.set_minimized(false);
+        }
+        self.viewers[0].window.focus();
+        if was_local
+            && (self.settings.start_fullscreen || self.extended_session || self.viewers.len() > 1)
+        {
+            self.set_fullscreen_all(true);
         }
     }
 
@@ -698,7 +708,10 @@ impl App {
     /// A monitor was turned on or off, plugged or unplugged during a session:
     /// the Mac gets that many extra screens.
     fn follow_monitors(&mut self) {
-        if !self.extended_session || self.pending_reconnect || self.ending_locally {
+        // Not while the person is using this computer: it would bring the
+        // remote screens to the front.
+        if !self.extended_session || self.pending_reconnect || self.ending_locally || self.kvm_local
+        {
             self.monitor_watch = Default::default();
             return;
         }

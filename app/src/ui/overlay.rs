@@ -16,7 +16,7 @@ use crate::media::Snapshot;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
-pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(830.0, 52.0);
+pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(878.0, 52.0);
 pub const AUDIO: egui::Vec2 = egui::Vec2::new(210.0, 50.0);
 pub const ZOOM: egui::Vec2 = egui::Vec2::new(250.0, 50.0);
 
@@ -117,6 +117,8 @@ pub struct ToolbarState {
 pub struct ToolbarActions {
     pub stop: bool,
     pub toggle_fullscreen: bool,
+    /// Minimize the remote screens and use this computer.
+    pub minimize: bool,
     pub toggle_pin: bool,
     /// "Usar só este monitor" / "Usar todos os monitores" was clicked.
     pub toggle_monitor: bool,
@@ -210,6 +212,15 @@ pub fn toolbar_ui(
         }
     }
     separator(ui);
+    if widgets::icon_button(ui, ph::MINUS, 34.0, false)
+        .on_hover_text(format!(
+            "Minimizar e usar este computador (a sessão continua). Atalho: {}",
+            super::main_view::HOTKEY_LABEL
+        ))
+        .clicked()
+    {
+        out.minimize = true;
+    }
     let full_icon = if s.fullscreen {
         ph::CORNERS_IN
     } else {
@@ -497,7 +508,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if show_top {
         app.overlay_rects.push(top_rect);
         let (id, builder) = floating("tablex-toolbar", top, TOOLBAR);
-        ctx.show_viewport_immediate(id, builder, |ui, _| {
+        super::floating::show_window(ctx, id, builder, |ui, _| {
             let rect = ui.max_rect();
             actions = toolbar_ui(ui, rect, &state, &mut app.input_enabled);
         });
@@ -520,7 +531,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.overlay_rects.push(zoom_rect);
         let (id, builder) = floating("tablex-audio", audio, AUDIO);
         let mut audio_changed = false;
-        ctx.show_viewport_immediate(id, builder, |ui, _| {
+        super::floating::show_window(ctx, id, builder, |ui, _| {
             let rect = ui.max_rect();
             audio_changed = audio_ui(ui, rect, &mut app.settings.remote_audio);
         });
@@ -529,7 +540,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             app.send_audio();
         }
         let (id, builder) = floating("tablex-zoom", zoom, ZOOM);
-        ctx.show_viewport_immediate(id, builder, |ui, _| {
+        super::floating::show_window(ctx, id, builder, |ui, _| {
             let rect = ui.max_rect();
             zoom_ui(ui, rect, &controls);
         });
@@ -547,6 +558,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             app.choose_monitor(only);
             return;
         }
+    }
+    if actions.minimize {
+        app.show_local(ctx);
+        return;
     }
     if actions.toggle_fullscreen {
         for v in &app.viewers {

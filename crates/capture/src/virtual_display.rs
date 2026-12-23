@@ -62,10 +62,23 @@ pub fn layout(main: [f64; 4], sizes: &[(f64, f64)], side: Side) -> Vec<(f64, f64
         .collect()
 }
 
+/// Pixel width, pixel height, Hz.
+#[cfg(target_os = "macos")]
+pub(crate) type Mode = (usize, usize, f64);
+
+/// Pixels and refresh rate of a screen this process created. macOS often
+/// refuses to tell the mode of a screen created mid-run to the process that
+/// created it, and "0×0" makes the other computer refuse the session.
+#[cfg(target_os = "macos")]
+pub(crate) fn own_mode(id: u32) -> Option<Mode> {
+    let list = mac::OURS.lock().unwrap();
+    list.iter().find(|o| o.0 == id).map(|o| o.1)
+}
+
 /// Whether a display was created by this process.
 pub fn is_ours(id: u32) -> bool {
     #[cfg(target_os = "macos")]
-    return mac::OURS.lock().unwrap().contains(&id);
+    return own_mode(id).is_some();
     #[allow(unreachable_code)]
     {
         let _ = id;
@@ -117,8 +130,8 @@ mod mac {
 
     use super::*;
 
-    /// Ids of the screens alive in this process.
-    pub static OURS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// Screens alive in this process: id and mode.
+    pub static OURS: Mutex<Vec<(u32, Mode)>> = Mutex::new(Vec::new());
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -143,7 +156,7 @@ mod mac {
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            OURS.lock().unwrap().retain(|&i| i != self.id);
+            OURS.lock().unwrap().retain(|o| o.0 != self.id);
             let _ = &self.object; // released right after this
         }
     }
@@ -228,7 +241,9 @@ mod mac {
             if id == 0 {
                 return Err(CaptureError::Os("tela extra sem identificador".into()));
             }
-            OURS.lock().unwrap().push(id);
+            let px = if hidpi { 2 } else { 1 };
+            let mode = ((w * px) as usize, (h * px) as usize, hz);
+            OURS.lock().unwrap().push((id, mode));
             let handle = Handle {
                 object: display,
                 id,

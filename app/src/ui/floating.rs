@@ -35,6 +35,37 @@ fn builder(title: &str, pos: egui::Pos2, size: egui::Vec2) -> ViewportBuilder {
         .with_inner_size(size)
 }
 
+/// Shows a floating window. On Windows a new window would be on screen, black
+/// and empty, until its first frame is drawn: it flashed like a terminal every
+/// time a toolbar or notice came up. There it is created hidden and shown once
+/// drawn. (Not on macOS: showing a hidden window takes the keyboard focus.)
+pub fn show_window<T>(
+    ctx: &egui::Context,
+    id: ViewportId,
+    builder: ViewportBuilder,
+    content: impl FnMut(&mut Ui, egui::ViewportClass) -> T,
+) -> T {
+    let builder = if cfg!(target_os = "windows") {
+        hidden_until_drawn(ctx, id, builder)
+    } else {
+        builder
+    };
+    ctx.show_viewport_immediate(id, builder, content)
+}
+
+fn hidden_until_drawn(
+    ctx: &egui::Context,
+    id: ViewportId,
+    builder: ViewportBuilder,
+) -> ViewportBuilder {
+    // Listed: the window exists, so a previous frame drew it.
+    let drawn = ctx.input(|i| i.raw.viewports.contains_key(&id));
+    if !drawn {
+        ctx.request_repaint();
+    }
+    builder.with_visible(drawn)
+}
+
 /// Size of the screen the main window is on (primary screen fallback).
 fn screen(ctx: &egui::Context) -> egui::Vec2 {
     ctx.input(|i| i.viewport().monitor_size)
@@ -81,7 +112,8 @@ pub fn request_window(
         tablex_render::raise_window(REQUEST_TITLE, false);
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
-    ctx.show_viewport_immediate(
+    show_window(
+        ctx,
         id,
         builder(REQUEST_TITLE, pos, REQUEST).with_active(true),
         |ui, _| {
@@ -156,7 +188,8 @@ pub fn request_window(
 pub fn mic_offer_window(ctx: &egui::Context, gfx: &Gfx) -> Option<bool> {
     let pos = ((screen(ctx) - MIC_OFFER) / 2.0).to_pos2();
     let mut answer = None;
-    ctx.show_viewport_immediate(
+    show_window(
+        ctx,
         ViewportId::from_hash_of("tablex-mic-offer"),
         builder(MIC_OFFER_TITLE, pos, MIC_OFFER),
         |ui, _| {
@@ -213,7 +246,8 @@ pub fn sharing_badge(ctx: &egui::Context, with: &str, since: Instant) -> bool {
     // Bottom-right, above the Windows taskbar / macOS Dock area.
     let pos = pos2(s.x - BADGE.x - 24.0, s.y - BADGE.y - 96.0);
     let mut stop = false;
-    ctx.show_viewport_immediate(
+    show_window(
+        ctx,
         ViewportId::from_hash_of("tablex-badge"),
         builder(BADGE_TITLE, pos, BADGE),
         |ui, _| {
@@ -273,7 +307,8 @@ pub fn toast(ctx: &egui::Context, text: &str) -> bool {
     let size = vec2(BADGE.x, BADGE.y);
     let pos = pos2(s.x - size.x - 24.0, s.y - size.y - 96.0 - BADGE.y - 12.0);
     let mut close = false;
-    ctx.show_viewport_immediate(
+    show_window(
+        ctx,
         ViewportId::from_hash_of("tablex-toast"),
         builder(TOAST_TITLE, pos, size),
         |ui, _| {
@@ -315,4 +350,29 @@ pub fn toast(ctx: &egui::Context, text: &str) -> bool {
     tablex_render::raise_window(TOAST_TITLE, false);
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
     close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_is_shown_only_after_its_first_frame() {
+        let id = ViewportId::from_hash_of("w");
+        let visible = |exists: bool| {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            if exists {
+                input.viewports.insert(id, Default::default());
+            }
+            let mut visible = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                visible = hidden_until_drawn(ui.ctx(), id, ViewportBuilder::default()).visible;
+            });
+            out.textures_delta.clear(); // nothing is painted here
+            visible
+        };
+        assert_eq!(visible(false), Some(false));
+        assert_eq!(visible(true), Some(true));
+    }
 }

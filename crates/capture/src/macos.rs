@@ -4,6 +4,7 @@
 //! scaled on the GPU, and go to the encoder without touching the CPU. Idle
 //! frames (nothing changed on screen) are dropped here.
 
+use crate::virtual_display::Mode;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -69,6 +70,16 @@ pub(crate) fn display_rect(id: u32) -> Option<[f64; 4]> {
     (r.size.width > 0.0).then_some([r.origin.x, r.origin.y, r.size.width, r.size.height])
 }
 
+/// Pixels and refresh rate of a display: what macOS says; for a screen of
+/// ours, how it was created; else its size on the desktop. `None`: it has no
+/// size at all (being connected or removed right now) and cannot be shared.
+fn display_mode(told: Option<Mode>, ours: Option<Mode>, rect: Option<[f64; 4]>) -> Option<Mode> {
+    told.filter(|m| m.0 > 0 && m.1 > 0)
+        .or(ours)
+        .or(rect.map(|[_, _, w, h]| (w as usize, h as usize, 60.0)))
+        .filter(|m| m.0 > 0 && m.1 > 0)
+}
+
 fn list_displays() -> Vec<DisplayInfo> {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
@@ -79,9 +90,9 @@ fn list_displays() -> Vec<DisplayInfo> {
     let main = CGMainDisplayID();
     ids[..count as usize]
         .iter()
-        .map(|&id| {
+        .filter_map(|&id| {
             let mode = CGDisplayCopyDisplayMode(id);
-            let (w, h, hz) = mode.as_deref().map_or((0, 0, 60.0), |m| {
+            let told = mode.as_deref().map(|m| {
                 let hz = CGDisplayMode::refresh_rate(Some(m));
                 (
                     CGDisplayMode::pixel_width(Some(m)),
@@ -89,9 +100,11 @@ fn list_displays() -> Vec<DisplayInfo> {
                     if hz > 0.0 { hz } else { 60.0 },
                 )
             });
+            let (w, h, hz) =
+                display_mode(told, crate::virtual_display::own_mode(id), display_rect(id))?;
             let virt = crate::virtual_display::is_ours(id);
             let [x, y, bw, _] = display_rect(id).unwrap_or([0.0, 0.0, w as f64, 0.0]);
-            DisplayInfo {
+            Some(DisplayInfo {
                 id,
                 name: if id == main {
                     "Principal".into()
@@ -112,7 +125,7 @@ fn list_displays() -> Vec<DisplayInfo> {
                     1.0
                 },
                 virtual_display: virt,
-            }
+            })
         })
         .collect()
 }
@@ -530,5 +543,23 @@ impl ScreenCapturer for TestPattern {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_display_never_has_size_zero() {
+        let rect = Some([-1920.0, 0.0, 1920.0, 1080.0]);
+        let ours = Some((3840, 2160, 75.0));
+        let told = Some((2560, 1440, 60.0));
+        assert_eq!(display_mode(told, ours, rect), told);
+        // The second session of a run: macOS tells nothing about our screen.
+        assert_eq!(display_mode(None, ours, rect), ours);
+        assert_eq!(display_mode(Some((0, 0, 60.0)), ours, rect), ours);
+        assert_eq!(display_mode(None, None, rect), Some((1920, 1080, 60.0)));
+        assert_eq!(display_mode(None, None, None), None);
     }
 }

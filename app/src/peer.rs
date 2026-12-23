@@ -60,8 +60,8 @@ pub enum Command {
     AttachViewers(Vec<(Box<dyn Presenter>, Arc<ViewControls>)>),
     /// Internal: a control message produced off the network task.
     SendControl(Control),
-    /// Internal: the shared sound capture delivers nothing.
-    AudioStalled,
+    /// Internal: the shared sound capture delivers nothing (or is back).
+    AudioStalled(bool),
     /// Internal: a media pipeline died (`viewing`: the receiving side).
     MediaError {
         viewing: bool,
@@ -1037,8 +1037,8 @@ async fn handle_command(cmd: Command, st: &mut State, peer: &Peer, net_tx: &NetT
             }
             vec![]
         }
-        Command::AudioStalled => {
-            st.audio_stalled = true;
+        Command::AudioStalled(stalled) => {
+            st.audio_stalled = stalled;
             st.update_mute();
             vec![]
         }
@@ -1312,8 +1312,8 @@ async fn apply(actions: Vec<Action>, st: &mut State, ctx: &Ctx) {
                 let summary = st.summary.clone();
                 let synthetic = ctx.synthetic;
                 let commands = ctx.commands.clone();
-                let on_audio_stalled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = commands.send(Command::AudioStalled);
+                let on_audio_stalled: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |stalled| {
+                    let _ = commands.send(Command::AudioStalled(stalled));
                 });
                 st.audio_stalled = false;
                 match tokio::task::spawn_blocking(move || {

@@ -262,7 +262,7 @@ impl Sharing {
         control: Arc<dyn Fn(Control) + Send + Sync>,
         share_audio: Arc<AtomicBool>,
         summary: Option<Arc<SessionSummary>>,
-        on_audio_stalled: Arc<dyn Fn() + Send + Sync>,
+        on_audio_stalled: Arc<dyn Fn(bool) + Send + Sync>,
         synthetic: bool,
     ) -> anyhow::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -421,14 +421,15 @@ const AUDIO_REPORT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Failure only costs the sound: the controller is told why. Adds to
 /// `threads` one that logs what was captured and sent every [`AUDIO_REPORT`]
 /// (even when nothing arrives) and ends with `stop`; `on_stalled` is called
-/// once if a whole report window passes without any captured sound.
+/// with `true` when a whole report window passes without any captured sound,
+/// and with `false` once it is back.
 #[allow(clippy::too_many_arguments)]
 fn start_audio(
     out: DatagramHandle,
     share: Arc<AtomicBool>,
     control: &Arc<dyn Fn(Control) + Send + Sync>,
     summary: Option<Arc<SessionSummary>>,
-    on_stalled: Arc<dyn Fn() + Send + Sync>,
+    on_stalled: Arc<dyn Fn(bool) + Send + Sync>,
     stop: Arc<AtomicBool>,
     threads: &mut Vec<JoinHandle<()>>,
     synthetic: bool,
@@ -513,7 +514,13 @@ fn start_audio(
                     control(Control::Notice {
                         text: "O som do Mac não está chegando ao TableX".into(),
                     });
-                    on_stalled();
+                    on_stalled(true);
+                } else if c > 0 && std::mem::take(&mut told) {
+                    tracing::info!("audio: the capture is delivering again");
+                    control(Control::Notice {
+                        text: "O som do Mac voltou".into(),
+                    });
+                    on_stalled(false);
                 }
             }
         });
