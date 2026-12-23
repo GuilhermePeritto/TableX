@@ -123,6 +123,57 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 }
 
+/// See [`crate::viewer_key`].
+pub fn viewer_key(scan: u16, extended: bool, vk: u16, down: bool) -> bool {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let Ok(mut guard) = HOOK.lock() else {
+        return false;
+    };
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    let foreground =
+        unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as u64;
+    if !st.grab.wants_keys(foreground) {
+        return false;
+    }
+    let Some(hid) = keymap::from_windows(scan, extended, vk) else {
+        stats::bump(&stats::KEYS_UNMAPPED);
+        return false;
+    };
+    match st.router.route(hid, down, true, std::time::Instant::now()) {
+        Route::Hotkey => (st.sink)(LocalInput::Hotkey),
+        Route::Remote => {
+            TOLD.call_once(|| {
+                tracing::warn!("the keyboard hook missed a key; taking keys from the window");
+            });
+            stats::bump(&stats::KEYS_GRABBED);
+            (st.sink)(LocalInput::Key { hid, down });
+        }
+        Route::Local => return false,
+        Route::Drop => {}
+    }
+    true
+}
+
+/// Windows does not call a process's keyboard hook while one of its own
+/// windows is focused if the process is registered for raw keyboard input,
+/// and winit registers it at startup (the mouse hook is not affected: mouse
+/// works, no key arrives). TableX has no use for raw input.
+fn stop_raw_keyboard() {
+    use ::windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop
+        usUsage: 0x06,     // keyboard
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: Default::default(), // required to be null
+    };
+    let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+    if let Err(e) = unsafe { RegisterRawInputDevices(&[keyboard], size) } {
+        tracing::warn!("raw keyboard input still on: {e}");
+    }
+}
+
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let next = || unsafe { CallNextHookEx(None, code, wparam, lparam) };
     if code != HC_ACTION as i32 {
@@ -238,6 +289,7 @@ pub fn warp(x: f32, y: f32) {
 impl InputGrabber for HookGrabber {
     fn start(&mut self, grab: GrabSwitch, sink: Sink) -> Result<(), InputError> {
         self.stop();
+        stop_raw_keyboard();
         *HOOK.lock().unwrap() = Some(HookState {
             grab,
             sink,
@@ -493,5 +545,38 @@ impl InputInjector for SendInputInjector {
 
     fn set_remap(&mut self, remap: ModifierRemap) {
         self.remap = remap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::windows::Win32::UI::Input::{
+        GetRegisteredRawInputDevices, RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
+    };
+
+    fn raw_keyboard_registered() -> bool {
+        let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        let mut list = [RAWINPUTDEVICE::default(); 16];
+        let mut count = list.len() as u32;
+        let n = unsafe { GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut count, size) };
+        list.iter()
+            .take(n.min(16) as usize)
+            .any(|d| d.usUsagePage == 1 && d.usUsage == 6 && d.dwFlags.0 & RIDEV_REMOVE.0 == 0)
+    }
+
+    /// What winit does at startup must be undone, or no key reaches the hook.
+    #[test]
+    fn raw_keyboard_input_is_turned_off() {
+        let keyboard = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 6,
+            ..Default::default()
+        };
+        let size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        unsafe { RegisterRawInputDevices(&[keyboard], size) }.unwrap();
+        assert!(raw_keyboard_registered());
+        stop_raw_keyboard();
+        assert!(!raw_keyboard_registered());
     }
 }

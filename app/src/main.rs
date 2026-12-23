@@ -28,10 +28,12 @@ fn main() -> anyhow::Result<()> {
             windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
-    init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Terminal commands must not replace the log of the last session.
+    let command = matches!(args.first().map(String::as_str), Some("bench" | "selftest"));
+    init_logging(!command);
     log_panics();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("bench") {
         return bench::run(&args[1..]);
     }
@@ -90,13 +92,13 @@ fn log_panics() {
 /// Logs to the terminal and to `tablex.log` in the data folder (overwritten
 /// at each start), so a session can be diagnosed when the app was opened
 /// from the Dock / Start menu.
-fn init_logging() {
+fn init_logging(to_file: bool) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let file = settings::data_dir().and_then(|dir| {
+    let file = settings::data_dir().filter(|_| to_file).and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
         summary::rotate_log(&dir);
         std::fs::File::create(dir.join("tablex.log")).ok()

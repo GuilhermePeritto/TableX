@@ -483,10 +483,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         } else {
             0
         },
-        only_one_monitor: app
-            .settings
-            .monitor_choice
-            .contains_key(&app.local_fingerprint),
+        // Also when one was left out for being off.
+        only_one_monitor: app.extend_monitors.len() < app.local_monitors.len(),
         mic: app
             .remote
             .as_ref()

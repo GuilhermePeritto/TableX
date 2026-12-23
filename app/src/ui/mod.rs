@@ -205,6 +205,8 @@ pub struct App {
     extend_monitors: Vec<tablex_render::Monitor>,
     /// Connect again to the last target once the current session is over.
     pending_reconnect: bool,
+    /// Follows the monitors during a session with extra screens.
+    monitor_watch: crate::screens::Watch,
     /// Screens already worked out for the reconnect (DDC/CI runs once).
     prepared_screens: Option<Vec<tablex_render::Monitor>>,
     /// The Mac is showing this computer's monitors as its extra screens.
@@ -309,6 +311,7 @@ impl App {
             local_fingerprint: String::new(),
             extend_monitors: Vec::new(),
             pending_reconnect: false,
+            monitor_watch: Default::default(),
             prepared_screens: None,
             extended_session: false,
             cursor_shape: None,
@@ -635,18 +638,31 @@ impl App {
         });
     }
 
+    /// Asks the same computer again, over the connection already open (it
+    /// does not ask its user again).
+    fn reconnect(&mut self) {
+        let Some((addr, code)) = self.remote.as_ref().map(|r| (r.1, r.2.clone())) else {
+            self.target = self.settings.last_target.clone();
+            return self.connect();
+        };
+        let extend = self.extend_request();
+        self.send(Command::SetExtend(extend));
+        self.mode = Mode::Connecting;
+        self.send(Command::Control {
+            addr,
+            access_code: None,
+            expect: Some(code),
+        });
+    }
+
     /// The monitors that become Mac screens: powered-on ones, or the one the
     /// user picked for this set of monitors. Logs each decision.
-    fn screens_to_extend(&self) -> Vec<tablex_render::Monitor> {
+    fn screens_to_extend(&mut self) -> Vec<tablex_render::Monitor> {
         let mut all = tablex_render::monitors();
         for m in &mut all {
             m.power = tablex_render::monitor_power(&m.id);
         }
-        let choice = self
-            .settings
-            .monitor_choice
-            .get(&tablex_render::fingerprint(&all));
-        let used = crate::screens::screens_for(&all, choice.map(Vec::as_slice));
+        let used = self.pick_screens(&mut all);
         for m in &all {
             tracing::info!(
                 "monitor {} {}x{} escala {} energia {} → {}",
@@ -662,7 +678,72 @@ impl App {
                 }
             );
         }
+        self.hint_silent_monitor(&all, &used);
         used
+    }
+
+    /// The monitors of a reading to use, by the remembered choice or by which
+    /// ones are on.
+    fn pick_screens(&mut self, all: &mut [tablex_render::Monitor]) -> Vec<tablex_render::Monitor> {
+        if crate::screens::settle_power(all, &mut self.settings.monitors_answering) {
+            self.settings.save();
+        }
+        let choice = self
+            .settings
+            .monitor_choice
+            .get(&tablex_render::fingerprint(all));
+        crate::screens::screens_for(all, choice.map(Vec::as_slice))
+    }
+
+    /// A monitor was turned on or off, plugged or unplugged during a session:
+    /// the Mac gets that many extra screens.
+    fn follow_monitors(&mut self) {
+        if !self.extended_session || self.pending_reconnect || self.ending_locally {
+            self.monitor_watch = Default::default();
+            return;
+        }
+        let Some(mut all) = self.monitor_watch.poll() else {
+            return;
+        };
+        let wanted = self.pick_screens(&mut all);
+        if self
+            .monitor_watch
+            .changed(&all, &self.extend_monitors, &wanted)
+        {
+            tracing::info!(
+                "monitors changed: {} → {} extra screen(s)",
+                self.extend_monitors.len(),
+                wanted.len()
+            );
+            self.restart_with(wanted);
+        }
+    }
+
+    /// Says once per monitor that it cannot be told on from off, and what to
+    /// do if it is off.
+    fn hint_silent_monitor(
+        &mut self,
+        all: &[tablex_render::Monitor],
+        used: &[tablex_render::Monitor],
+    ) {
+        if used.len() < 2 {
+            return;
+        }
+        let silent = used.iter().find(|m| {
+            m.power == tablex_render::Power::Unknown
+                && !self
+                    .settings
+                    .monitors_hinted
+                    .contains(&tablex_render::fingerprint(std::slice::from_ref(m)))
+        });
+        let Some(m) = silent else { return };
+        let number = all.iter().position(|a| a.id == m.id).unwrap_or(0) + 1;
+        let key = tablex_render::fingerprint(std::slice::from_ref(m));
+        self.settings.monitors_hinted.insert(key);
+        self.settings.save();
+        self.toast(format!(
+            "O monitor {number} não informa se está ligado. Se estiver desligado, clique em “Usar só este monitor” na barra."
+        ));
     }
 
     /// "Use my monitors as extra screens": one per usable local monitor.
@@ -704,16 +785,26 @@ impl App {
             Some(id) => {
                 self.settings.monitor_choice.insert(key, vec![id]);
             }
+            // Back to automatic, unless it was automatic already and left a
+            // monitor out: then the person wants that one too.
             None => {
-                self.settings.monitor_choice.remove(&key);
+                if self.settings.monitor_choice.remove(&key).is_none() {
+                    let all = tablex_render::monitors().into_iter().map(|m| m.id);
+                    self.settings.monitor_choice.insert(key, all.collect());
+                }
             }
         }
         self.settings.save();
         let screens = self.screens_to_extend();
+        self.restart_with(screens);
+    }
+
+    /// Restarts the session with these monitors as the Mac's extra screens.
+    fn restart_with(&mut self, screens: Vec<tablex_render::Monitor>) {
         let count = screens.len();
         self.prepared_screens = Some(screens);
         self.toast(format!(
-            "Reconectando com {count} tela{}…",
+            "Ajustando para {count} tela{}…",
             if count == 1 { "" } else { "s" }
         ));
         self.pending_reconnect = true;
@@ -827,8 +918,7 @@ impl App {
                     }
                     if std::mem::take(&mut self.pending_reconnect) {
                         self.ending_locally = false;
-                        self.target = self.settings.last_target.clone();
-                        self.connect();
+                        self.reconnect();
                         continue;
                     }
                     if was && !std::mem::take(&mut self.ending_locally) {
@@ -1182,6 +1272,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         self.refresh_permissions();
+        self.follow_monitors();
         self.poll_updates(ctx);
         let floating = matches!(self.dialog, Some(Dialog::Incoming { .. }))
             || self.sharing.is_some()

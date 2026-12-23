@@ -248,6 +248,32 @@ mod tests {
             .unwrap();
     }
 
+    /// Monitors changed: the new session must not ask the person again.
+    #[test]
+    fn restarting_an_approved_session_does_not_ask_again() {
+        let _turn = turn();
+        if !has_video() {
+            return;
+        }
+        let (a, b) = pair(Policy::default());
+        a.control(&b);
+        b.wait("pergunta", |e| {
+            matches!(e, Event::IncomingRequest { .. }).then_some(())
+        })
+        .unwrap();
+        b.peer.send(Command::Answer(true));
+        a.watch().unwrap();
+        a.peer.send(Command::StopControl);
+        a.control(&b);
+        b.wait("fim", stopped_sharing).unwrap();
+        b.wait("compartilhar", |e| {
+            assert!(!matches!(e, Event::IncomingRequest { .. }), "asked again");
+            matches!(e, Event::Sharing { .. }).then_some(())
+        })
+        .unwrap();
+        a.watch().unwrap();
+    }
+
     #[test]
     fn wrong_identity_is_refused() {
         let _turn = turn();

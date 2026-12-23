@@ -252,6 +252,7 @@ impl RemoteControl {
         let hotkey = Arc::new(AtomicBool::new(false));
         let grab = GrabSwitch::default();
         let mut grabber = tablex_input::grabber()?;
+        tablex_render::set_viewer_keys(tablex_input::viewer_key);
         let (sh, hk, tx, sw) = (shared.clone(), hotkey.clone(), send.clone(), grab.clone());
         let sent = Arc::new(Mutex::new(SentCounts::default()));
         let counts = sent.clone();

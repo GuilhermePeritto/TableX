@@ -233,6 +233,20 @@ pub fn request_permission() -> bool {
     true
 }
 
+/// A key message that reached a window showing the remote screen. The keyboard
+/// hook swallows those keys, so one arriving there was missed by it: it goes
+/// remote from here instead of being lost. `true` when it was taken. Windows
+/// only (scan code, extended flag, virtual key).
+pub fn viewer_key(scan: u16, extended: bool, vk: u16, down: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    return win::viewer_key(scan, extended, vk, down);
+    #[allow(unreachable_code)]
+    {
+        let _ = (scan, extended, vk, down);
+        false
+    }
+}
+
 pub fn grabber() -> Result<Box<dyn InputGrabber>, InputError> {
     #[cfg(target_os = "macos")]
     return Ok(Box::new(macos::EventTapGrabber::default()));

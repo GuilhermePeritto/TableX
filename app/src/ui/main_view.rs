@@ -380,6 +380,36 @@ fn general(app: &mut App, ui: &mut Ui) {
                 Side::Right => "À direita do Mac",
                 Side::Above => "Acima do Mac",
             };
+            // A number fixed with "Usar só este monitor" in the session bar.
+            let fixed = app
+                .settings
+                .monitor_choice
+                .get(&app.local_fingerprint)
+                .map(Vec::len);
+            option_row(
+                ui,
+                ph::MONITOR,
+                "Quantidade de telas extras",
+                "Automática: acompanha os monitores ligados, mesmo durante a sessão.",
+                |ui| {
+                    let fixed_label = fixed.map(|n| format!("Fixa em {n}"));
+                    let current = fixed_label.as_deref().unwrap_or("Automática");
+                    egui::ComboBox::from_id_salt("extend_count")
+                        .selected_text(RichText::new(current).font(theme::medium(14.0)))
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(fixed.is_none(), "Automática").clicked()
+                                && fixed.is_some()
+                            {
+                                app.settings.monitor_choice.remove(&app.local_fingerprint);
+                                changed = true;
+                            }
+                            if let Some(label) = &fixed_label {
+                                let _ = ui.selectable_label(true, label);
+                            }
+                        });
+                },
+            );
             option_row(
                 ui,
                 ph::ARROWS_LEFT_RIGHT,

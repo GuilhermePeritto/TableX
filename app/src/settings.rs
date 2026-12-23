@@ -1,7 +1,7 @@
 //! User settings, persisted as JSON in the OS config folder
 //! (macOS: ~/Library/Application Support/TableX, Windows: %APPDATA%\TableX).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,11 @@ pub struct Settings {
     /// "Use only this monitor": monitor ids picked for a set of monitors
     /// (key = `tablex_render::fingerprint`).
     pub monitor_choice: HashMap<String, Vec<String>>,
+    /// Monitors that have told their power state before (key = `fingerprint`
+    /// of that monitor alone): silence from one of them means it is off.
+    pub monitors_answering: BTreeSet<String>,
+    /// Monitors already pointed out as never telling whether they are on.
+    pub monitors_hinted: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -114,6 +119,8 @@ impl Default for Settings {
             extend_side: tablex_proto::Side::Left,
             check_updates: true,
             monitor_choice: HashMap::new(),
+            monitors_answering: BTreeSet::new(),
+            monitors_hinted: BTreeSet::new(),
         }
     }
 }

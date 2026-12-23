@@ -122,6 +122,19 @@ unsafe extern "system" fn wnd_proc(
                     LRESULT(1)
                 }
             }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                if VIEWER_KEYS.get().is_some_and(|take| {
+                    let bits = lparam.0 as u32;
+                    take(
+                        (bits >> 16 & 0xFF) as u16,
+                        bits & (1 << 24) != 0,
+                        wparam.0 as u16,
+                        msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN,
+                    )
+                }) =>
+            {
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT if !shared.is_null() => {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -620,15 +633,34 @@ pub fn monitor_power(id: &str) -> Power {
                 return Power::Unknown;
             }
             let (mut current, mut max) = (0u32, 0u32);
-            let ok = GetVCPFeatureAndVCPFeatureReply(
-                physical[0].hPhysicalMonitor,
-                0xD6,
-                None,
-                &mut current,
-                Some(&mut max),
-            ) != 0;
+            let mut read = |code: u8| {
+                GetVCPFeatureAndVCPFeatureReply(
+                    physical[0].hPhysicalMonitor,
+                    code,
+                    None,
+                    &mut current,
+                    Some(&mut max),
+                ) != 0
+            };
+            // A single failed read is common: silence only counts repeated.
+            let mut power = Power::Unknown;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if read(0xD6) {
+                    power = power_from_vcp(true, current);
+                    break;
+                }
+                // Brightness: some monitors have no power mode to report, but
+                // an answer still means it has power.
+                if read(0x10) {
+                    power = Power::On;
+                    break;
+                }
+            }
             let _ = DestroyPhysicalMonitors(&physical);
-            return power_from_vcp(ok, current);
+            return power;
         }
     }
     Power::Unknown

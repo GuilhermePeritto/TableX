@@ -165,6 +165,18 @@ pub fn raise_window(title: &str, activate: bool) -> bool {
     }
 }
 
+/// Gets the key messages of viewer windows: scan code, extended flag, virtual
+/// key, down. Returns whether it took the key.
+pub type ViewerKeys = fn(u16, bool, u16, bool) -> bool;
+
+static VIEWER_KEYS: std::sync::OnceLock<ViewerKeys> = std::sync::OnceLock::new();
+
+/// Sets who gets the keys that reach a viewer window (Windows only; the first
+/// call wins).
+pub fn set_viewer_keys(handler: ViewerKeys) {
+    let _ = VIEWER_KEYS.set(handler);
+}
+
 /// Native id of the window in front (Windows HWND; 0 elsewhere).
 pub fn foreground_id() -> u64 {
     #[cfg(target_os = "windows")]

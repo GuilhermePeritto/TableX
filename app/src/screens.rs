@@ -1,6 +1,27 @@
 //! Which of this machine's monitors become screens of the remote Mac.
 
-use tablex_render::{Monitor, Power};
+use std::collections::BTreeSet;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use tablex_render::{Monitor, Power, fingerprint};
+
+/// A monitor without power (unplugged, HDMI still connected) does not say it
+/// is off: it says nothing, just like one that never answers. `answering`
+/// tells them apart: the monitors that have answered before. Learns from this
+/// reading; returns whether it learned anything.
+pub fn settle_power(monitors: &mut [Monitor], answering: &mut BTreeSet<String>) -> bool {
+    let mut learned = false;
+    for m in monitors {
+        let key = fingerprint(std::slice::from_ref(m));
+        match m.power {
+            Power::On | Power::Off => learned |= answering.insert(key),
+            Power::Unknown if answering.contains(&key) => m.power = Power::Off,
+            Power::Unknown => {}
+        }
+    }
+    learned
+}
 
 /// Monitors to use: the remembered choice if any of it is still connected,
 /// else every monitor not explicitly off. Never empty (falls back to the
@@ -33,10 +54,74 @@ pub fn screens_for(monitors: &[Monitor], choice: Option<&[String]>) -> Vec<Monit
         .collect()
 }
 
+/// Follows the monitors during a session, so that the number of extra screens
+/// changes along with them.
+#[derive(Default)]
+pub struct Watch {
+    reading: Option<Receiver<Vec<Monitor>>>,
+    last: Option<Instant>,
+    /// A change seen once; it counts when the next reading agrees (a monitor
+    /// may miss an answer, and Windows moves things around when one appears).
+    seen: Option<String>,
+}
+
+impl Watch {
+    const EVERY: Duration = Duration::from_secs(5);
+    const CONFIRM: Duration = Duration::from_millis(1500);
+
+    /// A finished reading, if any; starts the next one when it is time. The
+    /// power question takes tens of ms per monitor: never on the UI thread.
+    pub fn poll(&mut self) -> Option<Vec<Monitor>> {
+        if let Some(rx) = &self.reading {
+            let result = rx.try_recv();
+            if !matches!(result, Err(TryRecvError::Empty)) {
+                self.reading = None;
+            }
+            return result.ok();
+        }
+        let wait = if self.seen.is_some() {
+            Self::CONFIRM
+        } else {
+            Self::EVERY
+        };
+        let now = Instant::now();
+        if now.duration_since(*self.last.get_or_insert(now)) >= wait {
+            self.last = Some(now);
+            let mut monitors = tablex_render::monitors(); // UI thread (macOS)
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                for m in &mut monitors {
+                    m.power = tablex_render::monitor_power(&m.id);
+                }
+                let _ = tx.send(monitors);
+            });
+            self.reading = Some(rx);
+        }
+        None
+    }
+
+    /// Whether the session in `current` should move to `wanted`. `all`: the
+    /// reading it came from. Every monitor off is this computer putting its
+    /// screens to sleep, not a change.
+    pub fn changed(&mut self, all: &[Monitor], current: &[Monitor], wanted: &[Monitor]) -> bool {
+        let new = fingerprint(wanted);
+        if all.iter().all(|m| m.power == Power::Off) || new == fingerprint(current) {
+            self.seen = None;
+            return false;
+        }
+        if self.seen.as_ref() == Some(&new) {
+            self.seen = None;
+            return true;
+        }
+        self.seen = Some(new);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tablex_render::{Rect, fingerprint};
+    use tablex_render::Rect;
 
     fn mon(id: &str, primary: bool, power: Power) -> Monitor {
         Monitor {
@@ -65,6 +150,61 @@ mod tests {
     fn off_monitor_is_skipped() {
         let list = [mon("A", true, Power::On), mon("B", false, Power::Off)];
         assert_eq!(ids(&screens_for(&list, None)), ["A"]);
+    }
+
+    /// The real case: two monitors, one unplugged from the wall with the HDMI
+    /// cable still in.
+    #[test]
+    fn silence_from_a_monitor_that_used_to_answer_means_off() {
+        let mut answering = BTreeSet::new();
+        let mut both = [mon("A", true, Power::On), mon("B", false, Power::On)];
+        assert!(settle_power(&mut both, &mut answering));
+        assert_eq!(ids(&screens_for(&both, None)), ["A", "B"]);
+
+        let mut unplugged = [mon("A", true, Power::On), mon("B", false, Power::Unknown)];
+        assert!(!settle_power(&mut unplugged, &mut answering));
+        assert_eq!(ids(&screens_for(&unplugged, None)), ["A"]);
+        // Back on: used again.
+        settle_power(&mut both, &mut answering);
+        assert_eq!(ids(&screens_for(&both, None)), ["A", "B"]);
+    }
+
+    #[test]
+    fn number_of_screens_follows_the_monitors() {
+        let (a, b) = (mon("A", true, Power::On), mon("B", false, Power::On));
+        let both = [a.clone(), b.clone()];
+        let mut w = Watch::default();
+        // Nothing new.
+        assert!(!w.changed(&both, &both, &both));
+        // B unplugged: only after a second reading agrees.
+        let one = [a.clone()];
+        assert!(!w.changed(&one, &both, &one));
+        assert!(w.changed(&one, &both, &one));
+        // B back.
+        assert!(!w.changed(&both, &one, &both));
+        assert!(w.changed(&both, &one, &both));
+        // One missed answer changes nothing.
+        assert!(!w.changed(&both, &both, &one));
+        assert!(!w.changed(&both, &both, &both));
+        assert!(!w.changed(&both, &both, &one));
+    }
+
+    /// Windows turning the screens off when idle must not touch the session.
+    #[test]
+    fn screens_asleep_do_not_end_the_session() {
+        let both = [mon("A", true, Power::Off), mon("B", false, Power::Off)];
+        let wanted = screens_for(&both, None);
+        let mut w = Watch::default();
+        assert!(!w.changed(&both, &both, &wanted));
+        assert!(!w.changed(&both, &both, &wanted));
+    }
+
+    /// A laptop panel never answers: it must not be taken for off.
+    #[test]
+    fn a_monitor_that_never_answered_is_used() {
+        let mut list = [mon("A", true, Power::Unknown), mon("B", false, Power::On)];
+        settle_power(&mut list, &mut BTreeSet::new());
+        assert_eq!(ids(&screens_for(&list, None)), ["A", "B"]);
     }
 
     #[test]

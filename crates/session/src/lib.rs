@@ -89,7 +89,15 @@ pub struct Session {
     /// Wrong access codes in a row (survives reconnects: kept by the owner).
     pub code_failures: u32,
     pub code_locked_until_us: u64,
+    /// Until when the remote that just ended its approved session may start
+    /// again without asking (see [`RESUME_US`]).
+    resume_until_us: u64,
 }
+
+/// A controller changing its number of screens ends the session and asks for
+/// a new one at once: within this time, on the same connection, the approval
+/// (and access code) it already had still stands.
+const RESUME_US: u64 = 10_000_000;
 
 /// Upper bounds for stream parameters sent by the remote peer.
 pub fn streams_are_sane(streams: &[StreamParams]) -> bool {
@@ -134,6 +142,7 @@ impl Session {
             sharing: Sharing::Idle,
             code_failures: 0,
             code_locked_until_us: 0,
+            resume_until_us: 0,
         };
         s.sync_local();
         s
@@ -144,6 +153,9 @@ impl Session {
     }
 
     pub fn set_policy(&mut self, policy: Policy) {
+        if policy != self.policy {
+            self.resume_until_us = 0;
+        }
         self.policy = policy;
         self.sync_local();
     }
@@ -308,6 +320,9 @@ impl Session {
                 if !matches!(self.sharing, Sharing::Idle) {
                     return reject(RejectReason::Busy);
                 }
+                if clock::now_us() < std::mem::take(&mut self.resume_until_us) {
+                    return self.accept(&request, choose_streams);
+                }
                 if let Some(code) = self.policy.access_code.clone().filter(|c| !c.is_empty()) {
                     let now = clock::now_us();
                     // After wrong guesses, refuse every attempt for a growing delay.
@@ -367,7 +382,10 @@ impl Session {
                 vec![Action::Rejected(reason)]
             }
             Control::StopViewing => match std::mem::replace(&mut self.sharing, Sharing::Idle) {
-                Sharing::Active { .. } => vec![Action::StopSharing],
+                Sharing::Active { .. } => {
+                    self.resume_until_us = clock::now_us() + RESUME_US;
+                    vec![Action::StopSharing]
+                }
                 Sharing::Asking { .. } => vec![Action::DismissAsk],
                 Sharing::Idle => vec![],
             },
@@ -512,6 +530,52 @@ mod tests {
         deliver(win.request_control(vec![VideoCodec::H264], None), &mut mac);
         let shown = deliver(mac.answer_request(false, streams), &mut win);
         assert_eq!(shown, vec![Action::Rejected(RejectReason::Declined)]);
+    }
+
+    /// The controller's number of monitors changed: it ends and asks again.
+    #[test]
+    fn an_approved_controller_may_resume_at_once() {
+        let policy = Policy {
+            access_code: Some("1234".into()),
+            ..Policy::default()
+        };
+        let ask = |win: &mut Session, mac: &mut Session, code: Option<&str>| {
+            let request = win.request_control(vec![VideoCodec::H264], code.map(Into::into));
+            deliver(request, mac)
+        };
+        let asked = |a: &[Action]| matches!(a, [Action::AskUser { .. }]);
+        let started = |a: &[Action]| a.iter().any(|a| matches!(a, Action::StartSharing(_)));
+        let approved = || {
+            let (mut win, mut mac) = pair(open(), policy.clone());
+            assert!(asked(&ask(&mut win, &mut mac, Some("1234"))));
+            deliver(mac.answer_request(true, streams), &mut win);
+            (win, mac)
+        };
+
+        let (mut win, mut mac) = approved();
+        deliver(win.stop_controlling(), &mut mac);
+        assert!(started(&ask(&mut win, &mut mac, None)));
+
+        // Ended by the person at the Mac: asks everything again.
+        let (mut win, mut mac) = approved();
+        deliver(mac.stop_sharing(), &mut win);
+        assert!(!started(&ask(&mut win, &mut mac, Some("1234"))));
+
+        // Rules changed meanwhile, or too late: asks again.
+        let (mut win, mut mac) = approved();
+        deliver(win.stop_controlling(), &mut mac);
+        mac.set_policy(Policy::default());
+        assert!(asked(&ask(&mut win, &mut mac, None)));
+        let (mut win, mut mac) = approved();
+        deliver(win.stop_controlling(), &mut mac);
+        mac.resume_until_us = 1;
+        assert!(asked(&ask(&mut win, &mut mac, Some("1234"))));
+
+        // A question given up on was never an approval.
+        let (mut win, mut mac) = pair(open(), Policy::default());
+        ask(&mut win, &mut mac, None);
+        deliver(win.stop_controlling(), &mut mac);
+        assert!(asked(&ask(&mut win, &mut mac, None)));
     }
 
     #[test]
