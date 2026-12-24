@@ -259,6 +259,7 @@ pub enum InputEvent {
         x: f32,
         y: f32,
     },
+    /// Motion without a position (games turning the camera).
     MouseRel {
         dx: i32,
         dy: i32,
@@ -292,14 +293,20 @@ impl InputEvent {
 /// Drops every pointer position directly followed by a newer one. After a
 /// network stall the positions arrive all at once: only the last matters,
 /// and replaying the others would make the pointer lag. Clicks, keys and
-/// scrolls keep their order and the position they happened at.
+/// scrolls keep their order and the position they happened at. Relative
+/// motions in a row are added up instead: none of the way is lost.
 pub fn coalesce_pointer(events: &mut Vec<InputEvent>) {
     let mut i = 0;
     let mut kept = 0;
     while i < events.len() {
         let stale = matches!(events[i], InputEvent::MouseAbs { .. })
             && matches!(events.get(i + 1), Some(InputEvent::MouseAbs { .. }));
-        if !stale {
+        if let (InputEvent::MouseRel { dx, dy }, Some(InputEvent::MouseRel { dx: nx, dy: ny })) =
+            (events[i], events.get_mut(i + 1))
+        {
+            *nx = nx.saturating_add(dx);
+            *ny = ny.saturating_add(dy);
+        } else if !stale {
             events[kept] = events[i];
             kept += 1;
         }
@@ -402,6 +409,10 @@ mod tests {
         coalesce_pointer(&mut ev);
         // The press stays at 0.2 and the release at 0.4: a drag still works.
         assert_eq!(ev, [at(0.2), click(true), at(0.4), click(false)]);
+        let rel = |dx, dy| InputEvent::MouseRel { dx, dy };
+        let mut ev = vec![rel(3, -1), rel(4, -2), click(true), rel(1, 1)];
+        coalesce_pointer(&mut ev);
+        assert_eq!(ev, [rel(7, -3), click(true), rel(1, 1)]);
         let mut none = vec![];
         coalesce_pointer(&mut none);
         assert!(none.is_empty());

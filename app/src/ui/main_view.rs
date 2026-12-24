@@ -14,6 +14,8 @@ use crate::settings::Quality;
 
 /// The switch hotkey, as shown to the user.
 pub const HOTKEY_LABEL: &str = "Ctrl + Alt + Shift + F12";
+/// Turns game mode on and off during a session.
+pub const GAME_HOTKEY_LABEL: &str = "Ctrl + Alt + Shift + F11";
 
 /// Status and "Permitir" button for each OS permission TableX needs.
 pub fn permission_rows(ui: &mut Ui, missing: &[Permission], requested: &mut bool) {

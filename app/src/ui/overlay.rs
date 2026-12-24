@@ -16,7 +16,7 @@ use crate::media::Snapshot;
 use tablex_render::ViewControls;
 
 const PILL_FILL: Color32 = Color32::from_rgba_premultiplied(20, 17, 36, 236);
-pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(878.0, 52.0);
+pub const TOOLBAR: egui::Vec2 = egui::Vec2::new(926.0, 52.0);
 pub const AUDIO: egui::Vec2 = egui::Vec2::new(210.0, 50.0);
 pub const ZOOM: egui::Vec2 = egui::Vec2::new(250.0, 50.0);
 
@@ -120,6 +120,8 @@ pub struct ToolbarActions {
     /// Minimize the remote screens and use this computer.
     pub minimize: bool,
     pub toggle_pin: bool,
+    /// Game mode was asked for.
+    pub game: bool,
     /// "Usar só este monitor" / "Usar todos os monitores" was clicked.
     pub toggle_monitor: bool,
     /// The microphone button was clicked.
@@ -245,6 +247,15 @@ pub fn toolbar_ui(
         .clicked()
     {
         *remote_cursor = !*remote_cursor;
+    }
+    if widgets::icon_button(ui, ph::GAME_CONTROLLER, 34.0, false)
+        .on_hover_text(format!(
+            "Modo jogo: prende o mouse para girar a câmera. Para ligar e sair: {}",
+            super::main_view::GAME_HOTKEY_LABEL
+        ))
+        .clicked()
+    {
+        out.game = true;
     }
     let pin_icon = if s.pinned {
         ph::PUSH_PIN
@@ -388,6 +399,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Mode::Controlling { since } = app.mode else {
         return;
     };
+    if app.game_mode {
+        // The mouse is captured: nothing here could be clicked, and anything
+        // over the video costs latency.
+        app.toolbar_drag = None;
+        if overlay_focused(ctx) {
+            if let Some(v) = app.viewers.first() {
+                v.window.focus();
+            }
+        }
+        return;
+    }
     // Poll the cursor even while the toolbars are hidden.
     ctx.request_repaint_after(Duration::from_millis(60));
     let Some(first) = app.viewers.first() else {
@@ -558,6 +580,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             app.choose_monitor(only);
             return;
         }
+    }
+    if actions.game {
+        app.set_game_mode(true);
+        return;
     }
     if actions.minimize {
         app.show_local(ctx);

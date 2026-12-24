@@ -231,6 +231,8 @@ pub struct App {
     toolbar_drag: Option<f32>,
     /// The KVM hotkey handed the screen back to the local desktop.
     kvm_local: bool,
+    /// The mouse is captured and only its motion is sent (games).
+    game_mode: bool,
     /// Informational message about the session (e.g. input unavailable).
     notice: Option<String>,
     missing_permissions: Vec<Permission>,
@@ -333,6 +335,7 @@ impl App {
             focus_logged: None,
             toast: None,
             kvm_local: false,
+            game_mode: false,
             notice: None,
             missing_permissions: Vec::new(),
             permissions_checked: Instant::now() - Duration::from_secs(10),
@@ -503,9 +506,56 @@ impl App {
             local_monitors: self.local_monitors.clone(),
         };
         rc.update(views, around, focused, self.settings.swap_ctrl_cmd);
-        if rc.take_hotkey() {
+        let (switch, game) = (rc.take_hotkey(), rc.take_game_hotkey());
+        // It ends by itself when the remote screen loses the focus.
+        let ended = self.game_mode && !rc.game();
+        if ended {
+            self.set_game_mode(false);
+        } else if game {
+            self.set_game_mode(!self.game_mode);
+        }
+        if switch {
             self.toggle_kvm(ctx);
         }
+    }
+
+    /// Game mode: the mouse is captured and only its motion is sent, so the
+    /// camera of a game turns without stopping at the edge of the screen. The
+    /// local cursor is hidden meanwhile (it does not move).
+    pub(super) fn set_game_mode(&mut self, on: bool) {
+        let Some(rc) = &self.remote_control else {
+            return;
+        };
+        if on == self.game_mode || (on && !self.input_enabled) {
+            return;
+        }
+        rc.set_game(on);
+        self.game_mode = on;
+        tracing::info!("game mode {}", if on { "on" } else { "off" });
+        let hidden = tablex_render::Cursor {
+            width: 32,
+            height: 32,
+            hot_x: 0,
+            hot_y: 0,
+            scale: 1.0,
+            rgba: vec![0; 32 * 32 * 4],
+        };
+        let shape = if on {
+            Some(&hidden)
+        } else {
+            self.cursor_shape.as_ref()
+        };
+        for v in &self.viewers {
+            v.window.set_cursor(shape);
+        }
+        self.toast(if on {
+            format!(
+                "Modo jogo ligado. Para sair: {}",
+                main_view::GAME_HOTKEY_LABEL
+            )
+        } else {
+            "Modo jogo desligado.".into()
+        });
     }
 
     fn set_fullscreen_all(&self, on: bool) {
@@ -733,30 +783,46 @@ impl App {
     }
 
     /// Says once per monitor that it cannot be told on from off, and what to
-    /// do if it is off.
+    /// do if the guess is wrong.
     fn hint_silent_monitor(
         &mut self,
         all: &[tablex_render::Monitor],
         used: &[tablex_render::Monitor],
     ) {
-        if used.len() < 2 {
+        if all.len() < 2 {
             return;
         }
-        let silent = used.iter().find(|m| {
-            m.power == tablex_render::Power::Unknown
-                && !self
-                    .settings
-                    .monitors_hinted
-                    .contains(&tablex_render::fingerprint(std::slice::from_ref(m)))
+        let chosen = self
+            .settings
+            .monitor_choice
+            .contains_key(&tablex_render::fingerprint(all));
+        let silent = all.iter().enumerate().find_map(|(i, m)| {
+            let out = !used.iter().any(|u| u.id == m.id);
+            // Left out and used are different messages: one hint for each.
+            let key = format!(
+                "{}{}",
+                tablex_render::fingerprint(std::slice::from_ref(m)),
+                if out { ":fora" } else { "" }
+            );
+            (m.power == tablex_render::Power::Unknown
+                && !(out && chosen)
+                && !self.settings.monitors_hinted.contains(&key))
+            .then_some((i + 1, out, key))
         });
-        let Some(m) = silent else { return };
-        let number = all.iter().position(|a| a.id == m.id).unwrap_or(0) + 1;
-        let key = tablex_render::fingerprint(std::slice::from_ref(m));
+        let Some((number, out, key)) = silent else {
+            return;
+        };
         self.settings.monitors_hinted.insert(key);
         self.settings.save();
-        self.toast(format!(
-            "O monitor {number} não informa se está ligado. Se estiver desligado, clique em “Usar só este monitor” na barra."
-        ));
+        self.toast(if out {
+            format!(
+                "O monitor {number} parece desligado e ficou de fora. Se estiver ligado, clique em “Usar todos os monitores” na barra."
+            )
+        } else {
+            format!(
+                "O monitor {number} não informa se está ligado. Se estiver desligado, clique em “Usar só este monitor” na barra."
+            )
+        });
     }
 
     /// "Use my monitors as extra screens": one per usable local monitor.
@@ -860,6 +926,7 @@ impl App {
         self.remote_control = None;
         self.cursor_shape = None;
         self.kvm_local = false;
+        self.game_mode = false;
         for v in self.viewers.drain(..) {
             v.window.close();
         }
@@ -994,8 +1061,10 @@ impl App {
                     self.error(e);
                 }
                 Event::Cursor(c) => {
-                    for v in &self.viewers {
-                        v.window.set_cursor(Some(&c));
+                    if !self.game_mode {
+                        for v in &self.viewers {
+                            v.window.set_cursor(Some(&c));
+                        }
                     }
                     self.cursor_shape = Some(c);
                 }

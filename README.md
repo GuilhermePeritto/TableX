@@ -83,6 +83,13 @@ TABLEX_SYNTHETIC=1 tablex      # app compartilhando o padrão sintético
 cargo test -p tablex snapshots -- --ignored   # PNGs em target/snapshots/
 ```
 
+## Jogos
+
+Durante a sessão, `Ctrl+Alt+Shift+F11` (ou o botão de controle na barra) liga o
+**modo jogo**: o mouse fica preso e só o movimento dele é enviado, então a câmera
+gira sem parar na borda da tela. O mesmo atalho desliga. Os dois computadores
+precisam desta versão.
+
 ## Autoteste
 
 Os dois computadores precisam rodar a **mesma versão** (o protocolo mudou depois da

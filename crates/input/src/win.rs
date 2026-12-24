@@ -53,12 +53,16 @@ pub struct HookGrabber {
 /// Physical pixels → logical points of the monitor under the point (the
 /// space `ViewerWindow::frame` uses).
 fn logical(pt: POINT) -> (f32, f32) {
+    let s = scale_at(pt);
+    (pt.x as f32 / s, pt.y as f32 / s)
+}
+
+fn scale_at(pt: POINT) -> f32 {
     unsafe {
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx.max(96) as f32 / 96.0;
-        (pt.x as f32 / s, pt.y as f32 / s)
+        dx.max(96) as f32 / 96.0
     }
 }
 
@@ -109,6 +113,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             (st.sink)(LocalInput::Hotkey);
             LRESULT(1)
         }
+        Route::GameHotkey => {
+            (st.sink)(LocalInput::GameHotkey);
+            LRESULT(1)
+        }
         Route::Remote => {
             stats::bump(&stats::KEYS_GRABBED);
             (st.sink)(LocalInput::Key { hid, down });
@@ -143,6 +151,7 @@ pub fn viewer_key(scan: u16, extended: bool, vk: u16, down: bool) -> bool {
     };
     match st.router.route(hid, down, true, std::time::Instant::now()) {
         Route::Hotkey => (st.sink)(LocalInput::Hotkey),
+        Route::GameHotkey => (st.sink)(LocalInput::GameHotkey),
         Route::Remote => {
             TOLD.call_once(|| {
                 tracing::warn!("the keyboard hook missed a key; taking keys from the window");
@@ -196,10 +205,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 // motion is the distance from it, in logical points.
                 let mut at = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut at) };
-                let (cx, cy) = logical(at);
+                // One scale for both ends: the point may fall on a monitor
+                // with another one.
+                let s = scale_at(at);
                 (st.sink)(LocalInput::MouseDelta {
-                    dx: x - cx,
-                    dy: y - cy,
+                    dx: (m.pt.x - at.x) as f32 / s,
+                    dy: (m.pt.y - at.y) as f32 / s,
                 });
             } else if msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !captured {
                 (st.sink)(LocalInput::MouseMove { x, y });

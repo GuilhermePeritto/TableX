@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventSourceCreate(state: i32) -> *mut c_void;
     fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, down: bool) -> CGEventRef;
     fn CGEventCreateMouseEvent(
@@ -323,6 +324,10 @@ extern "C" fn tap_callback(
                 (st.sink)(LocalInput::Hotkey);
                 ptr::null_mut()
             }
+            Route::GameHotkey => {
+                (st.sink)(LocalInput::GameHotkey);
+                ptr::null_mut()
+            }
             Route::Remote => {
                 stats::bump(&stats::KEYS_GRABBED);
                 (st.sink)(LocalInput::Key { hid, down });
@@ -552,6 +557,8 @@ pub struct CgEventInjector {
     modifiers: u64,
     caps: bool,
     pos: CGPoint,
+    /// Display the pointer was last put on: relative motion stays inside it.
+    bounds: Option<DisplayRect>,
     /// (button, time, position, count) of the last click, for double-clicks.
     last_click: Option<(MouseButton, Instant, CGPoint, i64)>,
     double_click: f64,
@@ -574,6 +581,7 @@ impl CgEventInjector {
             modifiers: 0,
             caps: false,
             pos: CGPoint::default(),
+            bounds: None,
             last_click: None,
             double_click,
             scroll_rest: (0.0, 0.0),
@@ -648,28 +656,11 @@ impl CgEventInjector {
         }
     }
 
-    fn mouse(&self, kind: u32, button: u32, clicks: i64) {
-        unsafe {
-            let ev = CGEventCreateMouseEvent(self.src(), kind, self.pos, button);
-            if ev.is_null() {
-                return;
-            }
-            if clicks > 0 {
-                CGEventSetIntegerValueField(ev, F_CLICK_STATE, clicks);
-            }
-            CGEventSetFlags(ev, self.flags());
-            self.post(ev);
-        }
-    }
-
-    fn move_to(&mut self, display: u32, x: f32, y: f32) {
-        let Some(r) = (self.displays)(display) else {
-            return;
-        };
-        self.pos = CGPoint {
-            x: r.x + (x.clamp(0.0, 1.0) as f64) * (r.w - 1.0),
-            y: r.y + (y.clamp(0.0, 1.0) as f64) * (r.h - 1.0),
-        };
+    /// Moves the pointer to `pos`. `dx`/`dy`: how far the mouse moved. macOS
+    /// does not work it out for posted events, and games turn the camera by
+    /// it, not by the position.
+    fn motion(&mut self, pos: CGPoint, dx: i64, dy: i64) {
+        self.pos = pos;
         let (kind, button) = if self.held.is_down(MouseButton::Left) {
             (LEFT_DRAGGED, 0)
         } else if self.held.is_down(MouseButton::Right) {
@@ -679,7 +670,54 @@ impl CgEventInjector {
         } else {
             (MOUSE_MOVED, 0)
         };
-        self.mouse(kind, button, 0);
+        unsafe {
+            let ev = CGEventCreateMouseEvent(self.src(), kind, self.pos, button);
+            if ev.is_null() {
+                return;
+            }
+            CGEventSetIntegerValueField(ev, F_MOUSE_DELTA_X, dx);
+            CGEventSetIntegerValueField(ev, F_MOUSE_DELTA_Y, dy);
+            CGEventSetFlags(ev, self.flags());
+            self.post(ev);
+        }
+    }
+
+    fn move_to(&mut self, display: u32, x: f32, y: f32) {
+        let Some(r) = (self.displays)(display) else {
+            return;
+        };
+        self.bounds = Some(r);
+        let to = CGPoint {
+            x: r.x + (x.clamp(0.0, 1.0) as f64) * (r.w - 1.0),
+            y: r.y + (y.clamp(0.0, 1.0) as f64) * (r.h - 1.0),
+        };
+        // Rounding the ends, not the difference: slow moves add up right.
+        let dx = to.x.round() - self.pos.x.round();
+        let dy = to.y.round() - self.pos.y.round();
+        self.motion(to, dx as i64, dy as i64);
+    }
+
+    /// Motion without a position. Starts from where the pointer really is: a
+    /// game that holds it puts it back in the middle all the time.
+    fn move_by(&mut self, dx: i32, dy: i32) {
+        let mut to = unsafe {
+            let ev = CGEventCreate(ptr::null_mut());
+            if ev.is_null() {
+                self.pos
+            } else {
+                let at = CGEventGetLocation(ev);
+                CFRelease(ev);
+                at
+            }
+        };
+        to.x += dx as f64;
+        to.y += dy as f64;
+        // At the edge the pointer stops, but the motion is still reported.
+        if let Some(r) = self.bounds {
+            to.x = to.x.max(r.x).min(r.x + r.w - 1.0);
+            to.y = to.y.max(r.y).min(r.y + r.h - 1.0);
+        }
+        self.motion(to, dx as i64, dy as i64);
     }
 
     fn button(&mut self, button: MouseButton, down: bool) {
@@ -763,11 +801,7 @@ impl InputInjector for CgEventInjector {
                 self.key(hid, down);
             }
             InputEvent::MouseAbs { display_id, x, y } => self.move_to(display_id, x, y),
-            InputEvent::MouseRel { dx, dy } => {
-                self.pos.x += dx as f64;
-                self.pos.y += dy as f64;
-                self.mouse(MOUSE_MOVED, 0, 0);
-            }
+            InputEvent::MouseRel { dx, dy } => self.move_by(dx, dy),
             InputEvent::Button { button, down } => self.button(button, down),
             InputEvent::Scroll { dx, dy, precise } => self.scroll(dx, dy, precise),
             InputEvent::ReleaseAll => {

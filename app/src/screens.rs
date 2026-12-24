@@ -23,9 +23,11 @@ pub fn settle_power(monitors: &mut [Monitor], answering: &mut BTreeSet<String>) 
     learned
 }
 
-/// Monitors to use: the remembered choice if any of it is still connected,
-/// else every monitor not explicitly off. Never empty (falls back to the
-/// primary one). A monitor that did not answer DDC/CI is `Unknown` and stays.
+/// Monitors to use: the remembered choice if any of it is still connected
+/// (minus the ones known to be off), else the ones that say they are on. A
+/// silent monitor next to one that answers is most likely off with its cable
+/// still in, so it is left out; only when none answers do the silent ones
+/// count. Never empty (falls back to the primary one).
 pub fn screens_for(monitors: &[Monitor], choice: Option<&[String]>) -> Vec<Monitor> {
     if let Some(choice) = choice {
         let picked: Vec<Monitor> = monitors
@@ -33,17 +35,19 @@ pub fn screens_for(monitors: &[Monitor], choice: Option<&[String]>) -> Vec<Monit
             .filter(|m| choice.contains(&m.id))
             .cloned()
             .collect();
+        let lit = with_power(&picked, |p| p != Power::Off);
+        if !lit.is_empty() {
+            return lit;
+        }
         if !picked.is_empty() {
             return picked;
         }
     }
-    let active: Vec<Monitor> = monitors
-        .iter()
-        .filter(|m| m.power != Power::Off)
-        .cloned()
-        .collect();
-    if !active.is_empty() {
-        return active;
+    for wanted in [Power::On, Power::Unknown] {
+        let active = with_power(monitors, |p| p == wanted);
+        if !active.is_empty() {
+            return active;
+        }
     }
     monitors
         .iter()
@@ -52,6 +56,10 @@ pub fn screens_for(monitors: &[Monitor], choice: Option<&[String]>) -> Vec<Monit
         .cloned()
         .into_iter()
         .collect()
+}
+
+fn with_power(monitors: &[Monitor], keep: impl Fn(Power) -> bool) -> Vec<Monitor> {
+    monitors.iter().filter(|m| keep(m.power)).cloned().collect()
 }
 
 /// Follows the monitors during a session, so that the number of extra screens
@@ -101,11 +109,13 @@ impl Watch {
     }
 
     /// Whether the session in `current` should move to `wanted`. `all`: the
-    /// reading it came from. Every monitor off is this computer putting its
-    /// screens to sleep, not a change.
+    /// reading it came from. No monitor on and some off is this computer
+    /// putting its screens to sleep, not a change.
     pub fn changed(&mut self, all: &[Monitor], current: &[Monitor], wanted: &[Monitor]) -> bool {
         let new = fingerprint(wanted);
-        if all.iter().all(|m| m.power == Power::Off) || new == fingerprint(current) {
+        let asleep =
+            all.iter().any(|m| m.power == Power::Off) && !all.iter().any(|m| m.power == Power::On);
+        if asleep || new == fingerprint(current) {
             self.seen = None;
             return false;
         }
@@ -199,18 +209,46 @@ mod tests {
         assert!(!w.changed(&both, &both, &wanted));
     }
 
-    /// A laptop panel never answers: it must not be taken for off.
+    /// Off since TableX was installed: it has never answered, but the other
+    /// one does.
     #[test]
-    fn a_monitor_that_never_answered_is_used() {
-        let mut list = [mon("A", true, Power::Unknown), mon("B", false, Power::On)];
+    fn silent_monitor_next_to_one_that_answers_is_left_out() {
+        let mut list = [mon("A", false, Power::Unknown), mon("B", true, Power::On)];
         settle_power(&mut list, &mut BTreeSet::new());
+        assert_eq!(ids(&screens_for(&list, None)), ["B"]);
+        // "Usar todos os monitores": on, but does not speak DDC/CI.
+        let all = ["A".to_string(), "B".to_string()];
+        assert_eq!(ids(&screens_for(&list, Some(&all))), ["A", "B"]);
+    }
+
+    #[test]
+    fn silent_monitors_count_when_none_answers() {
+        let list = [
+            mon("A", true, Power::Unknown),
+            mon("B", false, Power::Unknown),
+        ];
         assert_eq!(ids(&screens_for(&list, None)), ["A", "B"]);
     }
 
     #[test]
-    fn unknown_power_still_counts() {
-        let list = [mon("A", true, Power::On), mon("B", false, Power::Unknown)];
-        assert_eq!(ids(&screens_for(&list, None)), ["A", "B"]);
+    fn choice_leaves_out_a_monitor_known_to_be_off() {
+        let list = [mon("A", true, Power::On), mon("B", false, Power::Off)];
+        let all = ["A".to_string(), "B".to_string()];
+        assert_eq!(ids(&screens_for(&list, Some(&all))), ["A"]);
+        let only_b = ["B".to_string()];
+        assert_eq!(ids(&screens_for(&list, Some(&only_b))), ["B"]);
+    }
+
+    /// The answering monitor goes to sleep next to a silent one: the session
+    /// must not jump to the silent one.
+    #[test]
+    fn sleep_next_to_a_silent_monitor_changes_nothing() {
+        let on = [mon("A", true, Power::On)];
+        let all = [mon("A", true, Power::Off), mon("B", false, Power::Unknown)];
+        let wanted = screens_for(&all, None);
+        let mut w = Watch::default();
+        assert!(!w.changed(&all, &on, &wanted));
+        assert!(!w.changed(&all, &on, &wanted));
     }
 
     #[test]

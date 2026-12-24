@@ -63,7 +63,8 @@ pub enum Power {
     On,
     /// Explicitly reported off or standby.
     Off,
-    /// Not asked, or the monitor did not answer: still counts as on.
+    /// Not asked, or the monitor did not answer (off at the wall, or it does
+    /// not speak DDC/CI): the caller decides.
     Unknown,
 }
 

@@ -587,6 +587,63 @@ pub fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
+/// The built-in panel of a laptop. It never speaks DDC/CI, and Windows drops
+/// it from the desktop when it is off (lid closed), so listed means on.
+fn is_internal(id: &str) -> bool {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        QueryDisplayConfig,
+    };
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            return false;
+        }
+        let mut paths = vec![Default::default(); np as usize];
+        let mut modes = vec![Default::default(); nm as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut np,
+            paths.as_mut_ptr(),
+            &mut nm,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        paths.iter().take(np as usize).any(|p| {
+            let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: p.sourceInfo.adapterId,
+                    id: p.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut name.header) != 0 {
+                return false;
+            }
+            let n = &name.viewGdiDeviceName;
+            let len = n.iter().position(|&c| c == 0).unwrap_or(n.len());
+            String::from_utf16_lossy(&n[..len]) == id
+                && [
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+                    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+                ]
+                .contains(&p.targetInfo.outputTechnology)
+        })
+    }
+}
+
 /// DDC/CI "power mode" (VCP 0xD6): 1 = on, 2..=5 = standby/suspend/off.
 /// Monitors that do not speak DDC/CI answer nothing: that is `Unknown`, not
 /// `Off`.
@@ -595,6 +652,9 @@ pub fn monitor_power(id: &str) -> Power {
         DestroyPhysicalMonitors, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
     };
+    if is_internal(id) {
+        return Power::On;
+    }
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
         _dc: HDC,
@@ -780,6 +840,13 @@ impl ViewerWindow for Win32Viewer {
     fn set_cursor(&self, cursor: Option<&Cursor>) {
         let new = cursor.and_then(make_cursor).map_or(0, |h| h.0 as isize);
         let old = std::mem::replace(&mut *self.shared.cursor.lock().unwrap(), new);
+        // While the mouse is captured no move arrives, so no WM_SETCURSOR.
+        unsafe {
+            let mut p = POINT::default();
+            if new != 0 && GetCursorPos(&mut p).is_ok() && WindowFromPoint(p) == self.hwnd() {
+                SetCursor(Some(HCURSOR(new as *mut _)));
+            }
+        }
         if old != 0 {
             unsafe {
                 let _ = DestroyCursor(HCURSOR(old as *mut _));

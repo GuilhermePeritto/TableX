@@ -66,13 +66,16 @@ pub enum LocalInput {
     },
     /// The switch hotkey (Ctrl+Alt+Shift+F12) was pressed. Never forwarded.
     Hotkey,
+    /// The game mode hotkey (Ctrl+Alt+Shift+F11) was pressed while keys go
+    /// to the remote. Never forwarded.
+    GameHotkey,
 }
 
 /// Shared switches. Keys: while set, the grabber swallows every key locally
 /// (including Win, Alt+Tab, Cmd+Tab, Cmd+Space) and hands it to the sink.
 /// Mouse: while set, mouse motion, buttons and wheel are swallowed too and
-/// motion arrives as [`LocalInput::MouseDelta`] (the remote cursor is on a
-/// remote screen that is not shown here, e.g. the Mac's own screen).
+/// motion arrives as [`LocalInput::MouseDelta`] (game mode, or the remote
+/// cursor is on a remote screen that is not shown here, e.g. the Mac's own).
 #[derive(Clone, Default)]
 pub struct GrabSwitch {
     keys: Arc<AtomicBool>,
@@ -303,27 +306,39 @@ impl Held {
     }
 }
 
-/// Detects the switch hotkey from the physical key stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hotkey {
+    /// Ctrl+Alt+Shift+F12.
+    Switch,
+    /// Ctrl+Alt+Shift+F11.
+    Game,
+}
+
+/// Detects the hotkeys from the physical key stream.
 #[derive(Default)]
 pub struct HotkeyDetector {
     held: Held,
 }
 
 impl HotkeyDetector {
-    /// Feeds a key; returns true when it completes the hotkey (that key
-    /// event must then be swallowed and not forwarded).
-    pub fn feed(&mut self, hid: Hid, down: bool) -> bool {
+    /// Feeds a key; returns the hotkey it completes (that key event must
+    /// then be swallowed and not forwarded).
+    pub fn feed(&mut self, hid: Hid, down: bool) -> Option<Hotkey> {
         use keymap::usage::*;
         let either = |a, b| self.held.key_down(Hid::key(a)) || self.held.key_down(Hid::key(b));
+        let key = match hid {
+            h if h == Hid::key(F12) => Some(Hotkey::Switch),
+            h if h == Hid::key(F11) => Some(Hotkey::Game),
+            _ => None,
+        };
         let hit = down
-            && hid == Hid::key(F12)
             && either(LEFT_CTRL, RIGHT_CTRL)
             && either(LEFT_ALT, RIGHT_ALT)
             && either(LEFT_SHIFT, RIGHT_SHIFT);
         if hid.is_modifier() {
             self.held.key(hid, down);
         }
-        hit
+        key.filter(|_| hit)
     }
 }
 
@@ -332,6 +347,8 @@ impl HotkeyDetector {
 pub enum Route {
     /// The switch hotkey: swallowed, never forwarded.
     Hotkey,
+    /// The game mode hotkey: swallowed, never forwarded.
+    GameHotkey,
     /// Swallowed here and sent to the other machine.
     Remote,
     /// Left to this machine.
@@ -352,6 +369,8 @@ const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_millis(2500
 #[derive(Default)]
 pub struct KeyRouter {
     hotkey: HotkeyDetector,
+    /// Last press or repeat of the game mode hotkey: holding it is one press.
+    game: Option<std::time::Instant>,
     /// Keys whose press went to this machine / to the remote, and when they
     /// last pressed or repeated.
     local: Vec<(Hid, std::time::Instant)>,
@@ -370,8 +389,19 @@ impl KeyRouter {
             let i = list.iter().position(|(h, _)| *h == hid)?;
             Some(list.swap_remove(i).1)
         }
-        if self.hotkey.feed(hid, down) {
-            return Route::Hotkey;
+        match self.hotkey.feed(hid, down) {
+            Some(Hotkey::Switch) => return Route::Hotkey,
+            Some(Hotkey::Game) if grabbing => {
+                let held = self
+                    .game
+                    .replace(now)
+                    .is_some_and(|t| now.saturating_duration_since(t) < REPEAT_WINDOW);
+                return if held { Route::Drop } else { Route::GameHotkey };
+            }
+            _ => {}
+        }
+        if hid == Hid::key(keymap::usage::F11) && !down && self.game.take().is_some() {
+            return Route::Drop; // its press was not sent either
         }
         let by_focus = if grabbing {
             Route::Remote
@@ -415,6 +445,24 @@ mod tests {
     use super::*;
     use keymap::usage::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn game_hotkey_fires_once_per_press_and_only_for_the_remote() {
+        let t = Instant::now();
+        let f11 = Hid::key(F11);
+        let mut r = KeyRouter::default();
+        for m in [LEFT_CTRL, LEFT_ALT, LEFT_SHIFT] {
+            r.route(Hid::key(m), true, true, t);
+        }
+        assert_eq!(r.route(f11, true, true, t), Route::GameHotkey);
+        let later = t + Duration::from_millis(500);
+        assert_eq!(r.route(f11, true, true, later), Route::Drop, "repeat");
+        assert_eq!(r.route(f11, false, true, later), Route::Drop);
+        assert_eq!(r.route(f11, true, true, later), Route::GameHotkey);
+        assert_eq!(r.route(f11, false, true, later), Route::Drop);
+        // This computer in use: an ordinary key.
+        assert_eq!(r.route(f11, true, false, later), Route::Local);
+    }
 
     /// Ctrl+Alt+Shift+F12 on this desktop brings the remote screen back: the
     /// modifiers are released after the switch, and must be released *here*.
@@ -485,13 +533,14 @@ mod tests {
     #[test]
     fn hotkey() {
         let mut h = HotkeyDetector::default();
-        assert!(!h.feed(Hid::key(F12), true));
+        assert_eq!(h.feed(Hid::key(F12), true), None);
         for m in [LEFT_CTRL, RIGHT_ALT, LEFT_SHIFT] {
-            assert!(!h.feed(Hid::key(m), true));
+            assert_eq!(h.feed(Hid::key(m), true), None);
         }
-        assert!(h.feed(Hid::key(F12), true));
+        assert_eq!(h.feed(Hid::key(F12), true), Some(Hotkey::Switch));
+        assert_eq!(h.feed(Hid::key(F11), true), Some(Hotkey::Game));
         h.feed(Hid::key(RIGHT_ALT), false);
-        assert!(!h.feed(Hid::key(F12), true));
+        assert_eq!(h.feed(Hid::key(F12), true), None);
     }
 
     #[test]

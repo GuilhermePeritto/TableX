@@ -8,6 +8,9 @@
 //! not shown here (the Mac's own). Pushing the cursor off the edge of this
 //! desktop toward it captures the mouse and drives the remote cursor there
 //! with relative motion, until it comes back onto a shown screen.
+//!
+//! Game mode also captures the mouse, sending only its motion: games turn the
+//! camera by it, and a position would stop at the edge of the screen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,6 +85,9 @@ struct Shared {
     /// Crossing re-arms once the cursor leaves the desktop edge (no
     /// ping-pong right after coming back).
     disarmed: bool,
+    /// Game mode, and the fraction of a point not sent yet.
+    game: bool,
+    game_rest: (f32, f32),
 }
 
 fn contains(r: &tablex_render::Rect, x: f32, y: f32) -> bool {
@@ -89,6 +95,14 @@ fn contains(r: &tablex_render::Rect, x: f32, y: f32) -> bool {
 }
 
 impl Shared {
+    /// Motion in game mode → whole points to send now, if any.
+    fn game_motion(&mut self, dx: f32, dy: f32) -> Option<(i32, i32)> {
+        let (x, y) = (self.game_rest.0 + dx, self.game_rest.1 + dy);
+        self.game_rest = (x.fract(), y.fract());
+        let whole = (x.trunc() as i32, y.trunc() as i32);
+        (whole != (0, 0)).then_some(whole)
+    }
+
     /// Pointer → (view index, normalised remote position).
     fn locate(&self, x: f32, y: f32) -> Option<(usize, f32, f32)> {
         self.views.iter().enumerate().find_map(|(i, v)| {
@@ -230,6 +244,7 @@ pub struct RemoteControl {
     grab: GrabSwitch,
     shared: Arc<Mutex<Shared>>,
     hotkey: Arc<AtomicBool>,
+    game_hotkey: Arc<AtomicBool>,
     was_grabbing: bool,
     send: Arc<dyn Fn(Control) + Send + Sync>,
     sent: Arc<Mutex<SentCounts>>,
@@ -250,6 +265,8 @@ impl RemoteControl {
             ..Default::default()
         }));
         let hotkey = Arc::new(AtomicBool::new(false));
+        let game_hotkey = Arc::new(AtomicBool::new(false));
+        let ghk = game_hotkey.clone();
         let grab = GrabSwitch::default();
         let mut grabber = tablex_input::grabber()?;
         tablex_render::set_viewer_keys(tablex_input::viewer_key);
@@ -277,6 +294,10 @@ impl RemoteControl {
                         hk.store(true, Ordering::Relaxed);
                         wake();
                     }
+                    LocalInput::GameHotkey => {
+                        ghk.store(true, Ordering::Relaxed);
+                        wake();
+                    }
                     LocalInput::Key { hid, down } => {
                         let hid = if s.swap_ctrl_cmd {
                             tablex_input::keymap::remap(hid, true, false)
@@ -287,7 +308,7 @@ impl RemoteControl {
                         input(InputEvent::Key { page, usage, down });
                     }
                     LocalInput::MouseMove { x, y } => {
-                        if s.away.is_some() {
+                        if s.away.is_some() || s.game {
                             return; // captured: motion arrives as deltas
                         }
                         if s.disarmed && s.off_edges(x, y) {
@@ -334,6 +355,11 @@ impl RemoteControl {
                         }
                         s.inside = at;
                     }
+                    LocalInput::MouseDelta { dx, dy } if s.game => {
+                        if let Some((dx, dy)) = s.game_motion(dx, dy) {
+                            input(InputEvent::MouseRel { dx, dy });
+                        }
+                    }
                     LocalInput::MouseDelta { dx, dy } => match s.move_away(dx, dy) {
                         Some(Step::Remote { display_id, nx, ny }) => {
                             input(InputEvent::MouseAbs {
@@ -367,7 +393,7 @@ impl RemoteControl {
                     },
                     LocalInput::Button { button, down } => {
                         let was_pressed = s.pressed.contains(&button);
-                        if down && (s.inside.is_some() || s.away.is_some()) {
+                        if down && (s.inside.is_some() || s.away.is_some() || s.game) {
                             s.pressed.push(button);
                             input(InputEvent::Button { button, down });
                         } else if !down && was_pressed {
@@ -376,7 +402,7 @@ impl RemoteControl {
                         }
                     }
                     LocalInput::Scroll { dx, dy, precise } => {
-                        if s.inside.is_some() || s.away.is_some() {
+                        if s.inside.is_some() || s.away.is_some() || s.game {
                             input(InputEvent::Scroll { dx, dy, precise });
                         }
                     }
@@ -388,6 +414,7 @@ impl RemoteControl {
             grab,
             shared,
             hotkey,
+            game_hotkey,
             was_grabbing: false,
             send,
             sent,
@@ -413,9 +440,10 @@ impl RemoteControl {
                 s.around = around;
             }
             s.swap_ctrl_cmd = swap_ctrl_cmd;
-            if s.away.is_some() && (!viewer_focused || s.views.is_empty()) {
+            if (s.away.is_some() || s.game) && (!viewer_focused || s.views.is_empty()) {
                 // Switched away (hotkey, Alt+Tab): give the mouse back.
                 s.away = None;
+                s.game = false;
                 self.grab.set_mouse(false);
             }
         }
@@ -472,6 +500,23 @@ impl RemoteControl {
                 sent.scroll
             );
         }
+    }
+
+    /// Game mode on/off (it also ends by itself when the focus leaves).
+    pub fn set_game(&self, on: bool) {
+        let mut s = self.shared.lock().unwrap();
+        s.game = on;
+        s.game_rest = (0.0, 0.0);
+        self.grab.set_mouse(on || s.away.is_some());
+    }
+
+    pub fn game(&self) -> bool {
+        self.shared.lock().unwrap().game
+    }
+
+    /// The game mode hotkey was pressed since the last call.
+    pub fn take_game_hotkey(&self) -> bool {
+        self.game_hotkey.swap(false, Ordering::Relaxed)
     }
 
     /// The switch hotkey was pressed since the last call.
@@ -620,6 +665,14 @@ mod tests {
         assert_eq!(inside(f32::NAN, 10.0, 100.0), 10.0);
         assert_eq!(inside(500.0, 10.0, 100.0), 109.0);
         assert_eq!(inside(50.0, 10.0, 100.0), 50.0);
+    }
+
+    #[test]
+    fn game_motion_keeps_the_fractions() {
+        let mut s = view();
+        assert_eq!(s.game_motion(0.6, -0.6), None);
+        assert_eq!(s.game_motion(0.6, -0.6), Some((1, -1)));
+        assert_eq!(s.game_motion(5000.0, 0.0), Some((5000, 0)), "no edge");
     }
 
     #[test]

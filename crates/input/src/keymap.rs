@@ -204,6 +204,7 @@ pub mod usage {
     pub const RIGHT_ALT: u16 = 0xE6;
     pub const RIGHT_GUI: u16 = 0xE7;
     pub const CAPS_LOCK: u16 = 0x39;
+    pub const F11: u16 = 0x44;
     pub const F12: u16 = 0x45;
     pub const PAUSE: u16 = 0x48;
     pub const KEYBOARD_MUTE: u16 = 0x7F;
